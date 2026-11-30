@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>Draw My Wish</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ctext y='52' font-size='52'%3E%E2%9C%8F%EF%B8%8F%3C/text%3E%3C/svg%3E" />
+  <meta name="description" content="Explore a living town, find out what people wish for in English, and draw it into the world." />
+</head>
+<body>
+  <div id="app">
+    <canvas id="scene" aria-label="Town"></canvas>
+    <div id="marks" aria-hidden="true"></div>
+    <div id="bubbles"></div>
+
+    <header id="hud" class="hidden">
+      <div id="picnic" class="chip-row" aria-label="Picnic party progress"></div>
+      <div class="hud-right">
+        <div id="score" class="score" aria-live="polite"><span class="star">★</span><b>0</b></div>
+        <button id="journalBtn" class="icon-btn" title="Journal / ノート" aria-label="Journal">📖</button>
+        <button id="settingsBtn" class="icon-btn" title="Settings / 設定" aria-label="Settings">⚙️</button>
+      </div>
+    </header>
+
+    <button id="actionBtn" class="action-btn hidden"><span class="en"></span><span class="ja"></span></button>
+    <div id="hint-move" class="hint-move hidden">
+      <span class="en">Walk: arrow keys or tap the ground</span><span class="ja">矢印キーか地面をタップで歩こう</span>
+    </div>
+
+    <section id="encounter" class="hidden" aria-label="Conversation">
+      <div id="drawPanel" class="panel draw-panel">
+        <div class="panel-title"><span class="en">Draw</span><span class="ja">描く</span></div>
+        <div id="padHost" class="pad-host">
+          <div id="padLock" class="pad-lock hidden">
+            <div class="lock-icon">💬</div>
+            <div class="en">Talk first!</div>
+            <div class="ja">まず話しかけてみよう</div>
+          </div>
+        </div>
+        <div class="pad-tools">
+          <button id="undoBtn" class="tool" aria-label="Undo"><span>↶</span><small>Undo</small></button>
+          <button id="eraseBtn" class="tool" aria-label="Eraser"><span>⌫</span><small>Eraser</small></button>
+          <button id="clearBtn" class="tool" aria-label="Clear"><span>🗑</span><small>Clear</small></button>
+          <button id="makeBtn" class="make-btn" disabled><span class="en">Make it!</span><span class="ja">作る</span></button>
+        </div>
+        <div id="chooser" class="chooser hidden" role="dialog" aria-label="Did you draw...?">
+          <div class="chooser-q"><span class="en">Is this your drawing?</span><span class="ja">描いたのはどれ？</span></div>
+          <div id="chooserOptions" class="chooser-options"></div>
+          <button id="chooserNone" class="chooser-none"><span class="en">None - draw again</span><span class="ja">ちがう・描き直す</span></button>
+        </div>
+      </div>
+
+      <div id="talkPanel" class="panel talk-panel">
+        <div class="talk-head">
+          <div id="talkName" class="talk-name"></div>
+          <button id="leaveBtn" class="leave-btn" aria-label="Leave"><span class="en">Bye</span><span class="ja">さよなら</span></button>
+        </div>
+        <ol id="history" class="history" aria-live="polite"></ol>
+        <div id="hints" class="hints hidden" role="dialog" aria-label="Hints">
+          <div class="hints-head"><span class="en">What can you ask?</span><span class="ja">何を聞く？</span><button id="hintsClose" class="hints-close" aria-label="Close">✕</button></div>
+          <div id="hintList" class="hint-list"></div>
+        </div>
+        <div id="speak" class="speak">
+          <div class="speak-row">
+            <button id="micBtn" class="mic-btn" aria-label="Talk"><span class="mic-icon">🎤</span></button>
+            <div class="mic-side">
+              <div id="micStatus" class="mic-status"><span class="en">Talk</span><span class="ja">話す</span></div>
+              <canvas id="wave" class="wave" width="240" height="44"></canvas>
+            </div>
+            <button id="hintBtn" class="hint-btn" aria-label="Hint"><span>💡</span><small>Hint</small></button>
+          </div>
+          <form id="typeRow" class="type-row">
+            <button type="button" id="keysBtn" class="keys-btn" aria-label="Type instead">⌨️</button>
+            <input id="typeInput" type="text" autocomplete="off" spellcheck="false" placeholder="Type in English... / 英語で入力" aria-label="Type in English" />
+            <button id="typeSend" type="submit" class="type-send">Ask</button>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <div id="flyer" class="flyer hidden"></div>
+
+    <div id="scoreCard" class="score-card hidden" role="dialog" aria-label="Points">
+      <div id="scoreTotal" class="score-total"></div>
+      <div id="scoreParts" class="score-parts"></div>
+      <button id="continueBtn" class="big-btn"><span class="en">Continue</span><span class="ja">つづける</span></button>
+    </div>
+
+    <div id="banner" class="banner hidden"></div>
+    <div id="toast" class="toast hidden"></div>
+    <div id="fade" class="fade"></div>
+
+    <div id="journal" class="sheet hidden" role="dialog" aria-label="Journal">
+      <div class="sheet-head"><b>Journal / ノート</b><button id="journalClose" class="icon-btn" aria-label="Close">✕</button></div>
+      <div id="journalBody" class="sheet-body"></div>
+    </div>
+
+    <div id="settings" class="sheet small hidden" role="dialog" aria-label="Settings">
+      <div class="sheet-head"><b>Settings / 設定</b><button id="settingsClose" class="icon-btn" aria-label="Close">✕</button></div>
+      <div class="sheet-body settings-body">
+        <label><input type="checkbox" id="setSlow" /> Slow voice / ゆっくり話す</label>
+        <label><input type="checkbox" id="setSound" checked /> Sound / 音</label>
+        <label><input type="checkbox" id="setTypeOnly" /> No microphone (type) / マイクを使わない</label>
+        <button id="resetBtn" class="danger-btn">Start over / 最初から</button>
+      </div>
+    </div>
+
+    <div id="title" class="title">
+      <div class="title-card">
+        <div class="logo">Draw <span>My</span> Wish</div>
+        <p class="tag"><span class="en">Ask in English. Draw the missing piece. Watch it come to life!</span><span class="ja">英語でたずねて、足りないものを描こう！</span></p>
+        <button id="startBtn" class="big-btn" disabled><span class="en">Loading...</span><span class="ja">準備中</span></button>
+        <button id="newBtn" class="text-btn hidden">New game / 新しく始める</button>
+        <p class="mic-note">🎤 <span class="ja">このゲームはマイクを使います。マイクがなくても文字で遊べます。</span></p>
+      </div>
+    </div>
+  </div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

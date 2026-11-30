@@ -1,0 +1,32 @@
+{
+  "name": "draw-my-wish",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Draw My Wish - explore a living low-poly town, find out what residents want through spoken English, and draw it into the world (Japanese grade 5-6 English).",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit -p tsconfig.json && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "e2e": "node tests/support/test-lock.mjs -- \"npm run build && playwright test --project=functional\"",
+    "e2e:visual": "node tests/support/test-lock.mjs -- \"npm run build && playwright test --project=visual --pass-with-no-tests\"",
+    "e2e:perf": "node tests/support/test-lock.mjs -- \"npm run build && playwright test --project=perf --pass-with-no-tests\"",
+    "e2e:full": "node tests/support/test-lock.mjs -- \"npm run build && playwright test --pass-with-no-tests\"",
+    "e2e:compat": "node tests/support/test-lock.mjs --swiftshader -- \"npm run build && playwright test --project=functional\"",
+    "test:kit": "node --test tests/support/kit.selftest.mjs"
+  },
+  "dependencies": {
+    "@fontsource/nunito": "^5.2.7",
+    "three": "0.186.1"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.63.0",
+    "@types/node": "24.19.2",
+    "@types/three": "0.186.0",
+    "typescript": "7.0.2",
+    "vite": "8.3.8",
+    "vitest": "5.1.1"
+  }
+}
