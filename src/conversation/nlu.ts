@@ -7,7 +7,7 @@
  * colour"), and every parse records its form so the NPC can model the full
  * sentence back and scoring can tell a sentence from a single word.
  */
-import { CATEGORY_WORDS, scan, type Entity, type Found } from "./lexicon.ts";
+import { CATEGORY_WORDS, SPORT_GEAR, scan, type Entity, type Found } from "./lexicon.ts";
 
 export type Intent =
   | "greet" | "thanks" | "bye" | "name" | "how_are_you" | "feeling_yn"
@@ -16,12 +16,13 @@ export type Intent =
   | "is_it_yn" | "what_color" | "what_size" | "what_shape" | "has_yn" | "how_many"
   | "have_you_yn" | "have_you_what" | "where_live" | "what_is_it"
   | "what_eat" | "eat_yn"
-  | "guess" | "repeat" | "dont_know" | "offer" | "statement" | "yes" | "no" | "unknown";
+  | "guess" | "repeat" | "dont_know" | "statement" | "yes" | "no" | "unknown";
 
 /** full = a complete question/sentence; partial = understandable but not standard; fragment = a word or two. */
 export type Form = "full" | "partial" | "fragment";
 
 export type Ref = { type: "object"; id: string } | { type: "talk"; word: string };
+export type AnswerRef = { kind: "object"; id: string } | { kind: "activity"; verb: string; thing: string } | { kind: "talk"; word: string };
 
 export interface Parsed {
   raw: string;
@@ -34,6 +35,8 @@ export interface Parsed {
   /** want_what: eat/drink/do/play/ride/go/thing. like_what / dislike_what: a category or "activity". */
   aspect?: string;
   objects: Ref[];
+  /** The noun or activity in the answer slot, independent of other mentions. */
+  answer?: AnswerRef;
   categories: string[];
   colors: string[];
   adjectives: { prop: string; value: boolean | string; word: string }[];
@@ -145,6 +148,39 @@ function all<T extends Entity["type"]>(found: Found[], type: T): Extract<Entity,
 
 const WANT_VERBS = new Set(["eat", "drink", "do", "play", "ride", "go", "have", "make", "see", "buy", "watch"]);
 
+function answerIn(phrase: string, mode: "identity" | "want" | "fragment", verb?: string): AnswerRef | undefined {
+  const [first, ...rest] = phrase.split(" ");
+  const hasArticle = ARTICLES.has(first);
+  const words = hasArticle ? rest : [first, ...rest];
+  if (!words[0]) return;
+  const found = scan(words);
+  const noun = found.at(-1);
+  // The answer must fill the slot. Known colors and adjectives may modify it.
+  const modifiers = found.slice(0, -1);
+  if (noun?.end === words.length && noun.start === modifiers.reduce((n, f) => n + f.end - f.start, 0)
+    && modifiers.every((f) => f.entities.some((e) => e.type === "color" || e.type === "adjective"))) {
+    const entities = noun.entities;
+    if (mode === "identity" && (entities.some((e) => e.type === "category")
+      || colorsOrAdjectives(entities) && !hasArticle)) return;
+    const sport = entities.find((e) => e.type === "sport")?.sport;
+    if (sport && mode !== "identity" && !hasArticle && (!verb || ["play", "cycle", "skate"].includes(verb))) {
+      return Object.hasOwn(SPORT_GEAR, sport) ? { kind: "activity", verb: verb ?? "play", thing: sport } : { kind: "talk", word: sport };
+    }
+    const object = entities.find((e) => e.type === "object");
+    if (object) return { kind: "object", id: object.id };
+    const talk = entities.find((e) => e.type === "talk");
+    if (talk && (mode !== "fragment" || hasArticle || !colorsOrAdjectives(entities))) return { kind: "talk", word: talk.word };
+    return;
+  }
+  if (!found.length && words.length === 1 && /^[a-z]+$/.test(words[0]) && !/^(?:it|that|this|one|something|anything|not|to|you|me|a|an|the|some)$/.test(words[0])) {
+    return { kind: "talk", word: words[0] };
+  }
+}
+
+function colorsOrAdjectives(entities: Entity[]): boolean {
+  return entities.some((e) => e.type === "color" || e.type === "adjective");
+}
+
 function categoryAspect(word: string | undefined): string | undefined {
   if (!word) return undefined;
   const w = word.trim();
@@ -212,7 +248,6 @@ function classify(p: Parsed, s: string, question: boolean, set: (i: Intent, f: F
   if (/\b(?:hint|clue)s?\b|^what is it$|^what is that$|^what is the answer$|^what does it look like$|^tell me more(?: about it)?$|^what is this$/.test(s)) { set("what_is_it", "full", "it"); return; }
   if (/^(?:pardon(?: me)?|sorry|what|huh|one more time|again|say (?:it|that) again|repeat(?: that| it)?|can you (?:say|repeat) (?:it|that)(?: again)?|could you say (?:it|that) again|what did you say|slowly|more slowly|slow down)$/.test(s)) { set("repeat", "full"); return; }
   if (/\b(?:i do not know|i have no idea|no idea|i do not understand|i give up|it is (?:too )?difficult|too difficult|help me|i am not sure|i can not do it)\b/.test(s)) { set("dont_know", "full"); return; }
-  if (/\b(?:here you are|here you go|this is for you|for you|let me (?:draw|make)|i (?:will|can|am going to|could) (?:draw|make|give))\b/.test(s)) { set("offer", "full"); return; }
 
   if ((m = s.match(/^(?:are you|you are|you|r u)(?: very| so| really| a little)? (\w+(?: \w+)?)$/)) && p.feeling) {
     set("feeling_yn", /^are you/.test(s) ? "full" : "partial", "you");
@@ -241,10 +276,11 @@ function classify(p: Parsed, s: string, question: boolean, set: (i: Intent, f: F
   if (/^what would you like$/.test(s)) { p.aspect = "thing"; set("want_what", "full", "you"); return; }
   if ((m = s.match(/^(?:(do|did) )?you (?:want|need|would like)\b|^would you like\b|^how about\b|^what about\b|^want\b|^need\b/))) {
     const after = s.replace(/^.*?\b(?:want|need|would like|like|about)\b\s*/, "");
-    const toVerb = after.match(/^to (\w+)/);
-    if (toVerb) p.verb = toVerbFrom(toVerb[1]) ?? p.verb;
+    const toVerb = after.match(/^to (\w+)\b\s*/);
+    if (toVerb) p.verb = toVerbFrom(toVerb[1]) ?? toVerb[1];
     else p.verb = undefined;
-    const form: Form = m[1] || /^would you like/.test(s) ? "full" : /^(how|what) about/.test(s) ? "full" : /^(want|need)\b/.test(s) ? "fragment" : "partial";
+    p.answer = answerIn(toVerb ? after.slice(toVerb[0].length) : after, "want", p.verb);
+    const form: Form = m[1] || /^(would you like|how about|what about)\b/.test(s) || (!question && /^you want\b/.test(s) && p.answer) ? "full" : /^(want|need)\b/.test(s) ? "fragment" : "partial";
     set("want_yn", form, "you");
     return;
   }
@@ -331,17 +367,21 @@ function classify(p: Parsed, s: string, question: boolean, set: (i: Intent, f: F
   if (/^what do you have\b|^what have you got\b/.test(s)) { set("have_you_what", "full", "you"); return; }
   if ((m = s.match(/^(?:(do|did) )?you have\b|^have you got\b/))) { set("have_you_yn", m[1] || /^have you got/.test(s) ? "full" : "partial", "you"); return; }
 
-  const identityOnly = p.objects.length > 0 && !p.adjectives.length && !p.colors.length && !p.categories.length;
-  if (/^(?:is|are|was) (?:it|they|that|this|he|she)\b|^is the (?:food|animal|thing|vegetable|fruit|sweet|drink)\b/.test(s)) {
-    set(identityOnly ? "guess" : "is_it_yn", "full", "it");
+  if ((m = s.match(/^(?:(?:is|are|was) (?:it|they|that|this|he|she)|is the (?:food|animal|thing|vegetable|fruit|sweet|drink))\b\s*/))) {
+    p.answer = answerIn(s.slice(m[0].length), "identity");
+    set(p.answer ? "guess" : "is_it_yn", "full", "it");
     return;
   }
-  if (/^(?:it is|that is|it|they are) \S/.test(s)) {
-    // "It's a penguin!" is a natural guess; "It is green?" is a question said with rising intonation.
-    if (identityOnly) { set("guess", question ? "partial" : "full", "it"); return; }
+  if ((m = s.match(/^(it is|that is|they are|it) (\S.*)$/))) {
+    p.answer = answerIn(m[2], "identity");
+    if (p.answer) { set("guess", m[1] === "it" ? "partial" : "full", "it"); return; }
     if (p.adjectives.length || p.colors.length || p.categories.length) { set("is_it_yn", "partial", "it"); return; }
+    return;
   }
-  if (/^(?:i think|i guess|maybe|perhaps)\b/.test(s) && p.objects.length) { set("guess", "full", "it"); return; }
+  if ((m = s.match(/^(?:i think|i guess|maybe|perhaps) (?:it is )?(.+)$/))) {
+    p.answer = answerIn(m[1], "identity");
+    if (p.answer) { set("guess", "full", "it"); return; }
+  }
 
   // ---- small talk statements -------------------------------------------------
   if (/^i (?:am|like|love|have|want|can|do not like|play|go|live|was|went|will|think)\b/.test(s)) { set("statement", "full"); return; }
@@ -355,10 +395,14 @@ function classify(p: Parsed, s: string, question: boolean, set: (i: Intent, f: F
   const words = s.split(" ");
   const stray = words.filter((w, i) => !covered.has(i) && !/^(?:a|an|the|some|is|it|that|this|maybe|please|ok|okay)$/.test(w));
   if (words.length > 4 || stray.length > 1) return;
-  if (p.objects.length) { set("guess", "fragment", "it"); return; }
+  const candidate = answerIn(s, "fragment");
+  if (candidate && (candidate.kind !== "talk" || p.objects.length || p.sport || question)) {
+    p.answer = candidate;
+    set(candidate.kind === "activity" || p.sport && !p.objects.length ? "want_yn" : "guess", "fragment", candidate.kind === "activity" ? "you" : "it");
+    return;
+  }
   if (p.feeling && !p.adjectives.length) { set("feeling_yn", "fragment", "you"); return; }
   if (p.colors.length || p.adjectives.length || p.categories.length) { set("is_it_yn", "fragment", "it"); return; }
-  if (p.sport) { set("want_yn", "fragment", "you"); return; }
   if (p.part) { set("has_yn", "fragment", "it"); return; }
   if (p.verb && /^(?:walk|run|jump|swim|fly|climb|talk|sing|dance|roll|bounce|float)$/.test(p.verb)) { set("can_it_yn", "fragment", "it"); return; }
 }

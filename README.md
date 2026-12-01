@@ -1,16 +1,15 @@
-# Draw My Wish
+# Mystery Town
 
-Ask in English. Draw the missing piece. Watch it come to life.
-
-**Play:** https://nolancasama.github.io/draw-my-wish/ (Chrome or Edge; a microphone is optional)
+Use Chrome or Edge with a microphone or keyboard. [Play Mystery Town](https://nolancasama.github.io/draw-my-wish/)
 
 A browser 3D town for Japanese elementary school English learners (grades 5-6).
 Residents need something - a hungry girl at an empty plate, kids waiting on a
 soccer field with no ball, a musician on an empty stage, a riddle by the pond.
-Students find out what they want by asking questions in English (spoken or
-typed), then draw it. A real sketch recogniser identifies the drawing; the
-resident reacts in English; the right thing comes to life and the town stays
-changed. Help everyone and the town holds a picnic party.
+Explore the town, talk to residents, and ask questions in English to learn
+what they want. Speak or type your answer using a question such as “Is it a
+guitar?” or “Do you want an apple?” When a resident accepts your answer, the
+object appears and changes the town. Help all eight residents to unlock the
+picnic party.
 
 ## Run
 
@@ -20,34 +19,31 @@ npm run dev        # http://localhost:5185
 npm run build && npm run preview   # production build on port 4185
 ```
 
-Chrome or Edge on a Chromebook/PC. A microphone is optional: typing works
-everywhere (the game switches to "マイクなしモード" by itself when the mic is
-blocked). URL options for development: `?reset` (clear saved progress),
-`?test` (instant voice), `?fakemic` (scripted speech recogniser).
+The game switches to マイクなしモード when the microphone is unavailable or
+blocked. Development URL options include `?reset` to clear saved progress,
+`?test` for instant dialogue, and `?fakemic` for scripted speech input.
 
 ## Controls
 
-- Walk: arrow keys / WASD, or tap/click the ground. Talk: Space, Enter or the
-  Talk button near someone (or tap them).
-- In a conversation: the microphone button (press to start, press to finish),
-  the 💡 hint button, the ⌨️ keyboard to type, and the drawing panel
-  (Undo, Eraser, Clear, Make it!).
+- Walk with the arrow keys or WASD, or tap the ground. Press Space or Enter,
+  select the Talk button, or tap a nearby resident to talk.
+- In a conversation, press the microphone button to start or finish
+  speaking. Use the keyboard button to type, the lightbulb for hints,
+  or a resident's line in the history to hear it again.
 
 ## Privacy and safety notes for schools
 
-- No accounts, no names or personal information are asked for or stored.
-  Progress is kept only in the browser's localStorage on that device.
-- Conversation understanding runs locally in the page; there is no AI chat
-  service. Speech-to-text uses the browser's built-in Web Speech API, which in
-  Chrome sends the audio to Google's speech service. If that is not allowed,
-  turn on "No microphone (type)" in Settings.
+- Players can start without an account. Progress and conversation history are
+  stored in the browser's localStorage on that device.
+- Conversation understanding runs locally in the page. Speech-to-text uses
+  the browser's built-in Web Speech API, which in Chrome sends audio to
+  Google's speech service. To use the keyboard only, switch on
+  マイクなしモード in Settings.
 
 ## Credits
 
-- Drawing recognition: a small CNN trained on the
-  [Quick, Draw! dataset](https://github.com/googlecreativelab/quickdraw-dataset)
-  (Google, CC BY 4.0), reused from the Magic Stationery project.
-- Font: Nunito (SIL Open Font License) via @fontsource.
+- Speech recognition and text-to-speech adapters reuse code from Magic Stationery.
+- The Nunito font (SIL Open Font License) is provided via @fontsource.
 - All models, sounds and art are generated in code.
 
 See `AGENTS.md` for architecture and testing, `DESIGN_DECISIONS.md` for why

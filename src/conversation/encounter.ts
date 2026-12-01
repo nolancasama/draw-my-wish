@@ -1,32 +1,16 @@
-/**
- * One conversation's lasting record and the rules that score it.
- *
- * Scoring follows the plan's priorities:
- * - solving earns the same points however you got there;
- * - English earns points only for new, understood, useful questions (repeats,
- *   noise and filibustering earn nothing; a capped amount overall);
- * - discovery counts facts learned by asking, never facts given away by a
- *   wrong drawing, so guessing can't harvest clues;
- * - efficiency drops only for drawings the resident turned down, never for
- *   time, microphone trouble or recognition failures.
- */
+/** A conversation's lasting record, scoring, and completion. */
 import { NON_DISCOVERY_FACTS, SCORING } from "../game/config.ts";
 import type { NpcDef } from "../data/npcs.ts";
-import { judge, openingLines, respond, type Ctx, type Drawn, type Reply, type Verdict } from "./engine.ts";
-import { parse, type Parsed } from "./nlu.ts";
 import type { ObjectDef } from "../data/objects.ts";
+import { classifyTurn, evaluateAnswer, openingLines, proposalReply, respond, type Ctx, type Reply } from "./engine.ts";
+import { parse, type Parsed } from "./nlu.ts";
 
 export type Via = "voice" | "typed" | "hint";
 
 export interface HistoryItem {
-  who: "npc" | "player" | "drawing" | "system";
+  who: "npc" | "player" | "system" | "legacy";
   text: string;
   via?: Via;
-  label?: string;
-  objectId?: string;
-  accepted?: boolean;
-  /** Small PNG data URL of the student's drawing. */
-  thumb?: string;
   t: number;
 }
 
@@ -41,7 +25,6 @@ export interface EncounterRecord {
   /** NPC id, or "creature:<uid>" for a created animal. */
   id: string;
   status: "new" | "active" | "done";
-  unlocked: boolean;
   facts: string[];
   feedbackFacts: string[];
   asked: string[];
@@ -49,6 +32,8 @@ export interface EncounterRecord {
   wrong: number;
   history: HistoryItem[];
   points: Points;
+  /** Communication points already earned by proposals. Older saves omit it. */
+  guessCommunication?: number;
   accepted?: string;
   feeling: string;
   turn: number;
@@ -58,8 +43,9 @@ export interface EncounterRecord {
 
 export function newRecord(id: string, feeling: string): EncounterRecord {
   return {
-    id, status: "new", unlocked: false, facts: [], feedbackFacts: [], asked: [], socialAsked: [], wrong: 0, history: [],
-    points: { solution: 0, communication: 0, discovery: 0, efficiency: 0 }, feeling, turn: 0, hintKeys: []
+    id, status: "new", facts: [], feedbackFacts: [], asked: [], socialAsked: [], wrong: 0, history: [],
+    points: { solution: 0, communication: 0, discovery: 0, efficiency: 0 },
+    guessCommunication: 0, feeling, turn: 0, hintKeys: []
   };
 }
 
@@ -77,11 +63,6 @@ export function ctxFor(rec: EncounterRecord, npc: NpcDef, creature?: ObjectDef):
   return { npc, challenge: creature ? null : npc.challenge ?? null, creature, done: rec.status === "done", feeling: rec.feeling, last, turn: rec.turn };
 }
 
-/** Is the drawing canvas open? */
-export function canvasOpen(rec: EncounterRecord, npc: NpcDef, creature?: ObjectDef): boolean {
-  if (creature || !npc.challenge || rec.status === "done") return true;
-  return !npc.challenge.requiresExchange || rec.unlocked;
-}
 
 export function begin(rec: EncounterRecord, npc: NpcDef, creature?: ObjectDef): string[] {
   const returning = rec.status !== "new";
@@ -94,102 +75,103 @@ export function begin(rec: EncounterRecord, npc: NpcDef, creature?: ObjectDef): 
 export interface TurnResult {
   parsed: Parsed;
   reply: Reply;
-  /** Points earned by this turn (already added to the record). */
   gained: Partial<Points>;
-  /** The canvas opened on this turn. */
-  opened: boolean;
-}
-
-function isChat(npc: NpcDef, creature?: ObjectDef): boolean {
-  return Boolean(creature) || !npc.challenge;
+  understood: boolean;
+  kind: "question" | "proposal" | "social" | "unknown";
+  correct?: boolean;
+  acceptedObjectId?: string;
+  solved: boolean;
 }
 
 export function say(rec: EncounterRecord, npc: NpcDef, parsed: Parsed, via: Via, creature?: ObjectDef): TurnResult {
   const ctx = ctxFor(rec, npc, creature);
-  const reply = respond(ctx, parsed);
+  const turn = classifyTurn(parsed, ctx);
+  const proposal = turn.kind === "proposal";
+  const verdict = proposal && via !== "hint" ? evaluateAnswer(ctx, turn.answer) : undefined;
+  const reply = verdict
+    ? proposalReply(ctx, parsed, verdict)
+    : proposal
+      ? { lines: ["What do you think it is?"], emotion: "think", facts: [], relevant: true, social: false, understood: true } satisfies Reply
+      : respond(ctx, parsed);
+
+  if (rec.status === "new" && ctx.challenge) rec.status = "active";
   rec.turn++;
   rec.history.push({ who: "player", text: parsed.raw, via, t: Date.now() });
   for (const text of reply.lines) rec.history.push({ who: "npc", text, t: Date.now() });
 
   const gained: Partial<Points> = {};
-  const chat = isChat(npc, creature) || rec.status === "done";
-  const commCap = chat ? SCORING.chatCap : SCORING.weights.communication;
-  let comm = 0;
-  if (reply.understood && parsed.intent !== "unknown") {
-    if (reply.social && !reply.relevant) {
-      if (!rec.socialAsked.includes(parsed.intent)) {
-        rec.socialAsked.push(parsed.intent);
-        comm = SCORING.social;
-      }
-    } else if (!rec.asked.includes(parsed.key)) {
-      const hinted = via === "hint" || rec.hintKeys.includes(parsed.key);
-      comm = SCORING.perQuestion[parsed.form] * (hinted ? SCORING.hintFactor : 1);
-      if (via === "hint") comm = 0;
-    }
-    if (!rec.asked.includes(parsed.key)) rec.asked.push(parsed.key);
-  }
-  comm = Math.max(0, Math.min(comm, commCap - rec.points.communication));
-  if (comm) {
-    rec.points.communication += comm;
-    gained.communication = comm;
+  const chat = !ctx.challenge || ctx.done;
+  if (reply.understood && turn.kind !== "unknown") {
+    // A tapped proposal cannot reserve credit for an answer the student could give later.
+    if (!proposal || verdict) scoreCommunication(rec, parsed, via, turn.kind, chat, gained);
+    if (!chat && turn.kind === "question") scoreDiscovery(rec, reply.facts, via, gained);
   }
 
-  if (!chat) {
-    let disc = 0;
-    for (const f of reply.facts) {
-      if (NON_DISCOVERY_FACTS.has(f) || f.startsWith("not:") || rec.facts.includes(f)) continue;
-      rec.facts.push(f);
-      if (!rec.feedbackFacts.includes(f)) disc += SCORING.perFact;
+  const result: TurnResult = { parsed, reply, gained, understood: reply.understood, kind: turn.kind, solved: false };
+  if (verdict?.accept && verdict.objectId) {
+    complete(rec, verdict.objectId, gained);
+    return { ...result, correct: true, acceptedObjectId: verdict.objectId, solved: true };
+  }
+  if (verdict) {
+    for (const fact of verdict.facts) {
+      if (!rec.feedbackFacts.includes(fact)) rec.feedbackFacts.push(fact);
     }
-    // Tapping a hint sentence (not speaking it) finds things out, but earns less.
-    if (via === "hint") disc *= 0.5;
-    disc = Math.max(0, Math.min(disc, SCORING.weights.discovery - rec.points.discovery));
-    if (disc) {
-      rec.points.discovery += disc;
-      gained.discovery = disc;
+    if (verdict.reason !== "unsupported" && verdict.reason !== "unknown") {
+      rec.wrong++;
+      result.correct = false;
     }
   }
+  return result;
+}
 
-  let opened = false;
-  if (reply.unlock && !rec.unlocked) {
-    rec.unlocked = true;
-    opened = npc.challenge?.requiresExchange === true && rec.status === "active";
+function scoreCommunication(rec: EncounterRecord, parsed: Parsed, via: Via, kind: TurnResult["kind"], chat: boolean, gained: Partial<Points>): void {
+  if (rec.asked.includes(parsed.key)) return;
+  rec.asked.push(parsed.key);
+  if (via === "hint") return;
+
+  let comm: number;
+  if (kind === "social") {
+    if (rec.socialAsked.includes(parsed.intent)) return;
+    rec.socialAsked.push(parsed.intent);
+    comm = SCORING.social;
+  } else {
+    const hinted = rec.hintKeys.includes(parsed.key);
+    comm = SCORING.perQuestion[parsed.form] * (hinted ? SCORING.hintFactor : 1);
   }
-  return { parsed, reply, gained, opened };
+  const cap = chat ? SCORING.chatCap : SCORING.weights.communication;
+  comm = Math.min(comm, cap - rec.points.communication);
+  if (kind === "proposal") comm = Math.min(comm, SCORING.guessCommCap - (rec.guessCommunication ?? 0));
+  if (comm <= 0) return;
+  rec.points.communication += comm;
+  gained.communication = comm;
+  if (kind === "proposal") rec.guessCommunication = (rec.guessCommunication ?? 0) + comm;
 }
 
-export interface DrawResult {
-  verdict: Verdict;
-  gained: Partial<Points>;
-  solved: boolean;
-}
-
-export function draw(rec: EncounterRecord, npc: NpcDef, drawn: Drawn, thumb: string | undefined, creature?: ObjectDef): DrawResult {
-  const ctx = ctxFor(rec, npc, creature);
-  const verdict = judge(ctx, drawn);
-  rec.turn++;
-  rec.history.push({ who: "drawing", text: drawn.o ? drawn.o.name : drawn.label, label: drawn.label, objectId: drawn.o?.id, accepted: verdict.accept, thumb, t: Date.now() });
-  for (const text of verdict.lines) rec.history.push({ who: "npc", text, t: Date.now() });
-  const gained: Partial<Points> = {};
-  const solving = rec.status === "active" && Boolean(npc.challenge) && !creature;
-  if (!solving) return { verdict, gained, solved: false };
-  for (const f of verdict.facts) if (!rec.facts.includes(f) && !rec.feedbackFacts.includes(f)) rec.feedbackFacts.push(f);
-  if (verdict.accept) {
-    rec.status = "done";
-    rec.accepted = drawn.o?.id;
-    rec.feeling = "happy";
-    rec.unlocked = true;
-    gained.solution = SCORING.weights.solution;
-    gained.efficiency = Math.max(0, SCORING.weights.efficiency - rec.wrong * SCORING.wrongPenalty);
-    rec.points.solution = gained.solution;
-    rec.points.efficiency = gained.efficiency;
-    return { verdict, gained, solved: true };
+function scoreDiscovery(rec: EncounterRecord, facts: string[], via: Via, gained: Partial<Points>): void {
+  let disc = 0;
+  for (const f of facts) {
+    if (NON_DISCOVERY_FACTS.has(f) || f.startsWith("not:") || rec.facts.includes(f)) continue;
+    rec.facts.push(f);
+    if (!rec.feedbackFacts.includes(f)) disc += SCORING.perFact;
   }
-  rec.wrong++;
-  return { verdict, gained, solved: false };
+  // Hint taps still reveal facts, at half the discovery credit.
+  if (via === "hint") disc *= 0.5;
+  disc = Math.min(disc, SCORING.weights.discovery - rec.points.discovery);
+  if (disc <= 0) return;
+  rec.points.discovery += disc;
+  gained.discovery = disc;
 }
 
-/** Record a fully revealed hint sentence, so asking it is "hint-assisted". */
+function complete(rec: EncounterRecord, id: string, gained: Partial<Points>): void {
+  rec.status = "done";
+  rec.accepted = id;
+  rec.feeling = "happy";
+  gained.solution = rec.points.solution = SCORING.weights.solution;
+  gained.efficiency = rec.points.efficiency = Math.max(0, SCORING.weights.efficiency - rec.wrong * SCORING.wrongPenalty);
+}
+
+
+/** Record a fully revealed hint sentence, so asking it is hint-assisted. */
 export function noteHint(rec: EncounterRecord, sentence: string): void {
   const key = parse(sentence).key;
   if (!rec.hintKeys.includes(key)) rec.hintKeys.push(key);

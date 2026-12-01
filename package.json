@@ -2,7 +2,7 @@
   "name": "draw-my-wish",
   "private": true,
   "version": "0.1.0",
-  "description": "Draw My Wish - explore a living low-poly town, find out what residents want through spoken English, and draw it into the world (Japanese grade 5-6 English).",
+  "description": "Mystery Town is a 3D deduction adventure for Japanese learners of English in grades 5–6. Ask residents questions and solve their wishes by speaking or typing.",
   "type": "module",
   "scripts": {
     "dev": "vite",

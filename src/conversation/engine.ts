@@ -1,8 +1,6 @@
 /**
- * The truth layer: answers questions and judges drawings from structured data
- * only (data/npcs.ts, data/objects.ts). It never invents a preference, never
- * moves the answer, and never decides a win from wording - a challenge is
- * completed only by `judge()` accepting a recognised object.
+ * The truth layer answers questions and evaluates proposed answers from
+ * structured data (data/npcs.ts, data/objects.ts and talk-only vocabulary).
  *
  * "It" means the thing the resident wants or is thinking of:
  * - one particular object (Hana's hidden food, Ume's secret animal), or
@@ -14,7 +12,8 @@
 import { OBJECTS, aName, canDo, isA, maybeObj, obj, shortName, type Ability, type Can, type ObjectDef } from "../data/objects.ts";
 import type { ChallengeDef, Constraint, Likes, NpcDef } from "../data/npcs.ts";
 import { SPORT_GEAR, talkThing, type TalkThing } from "./lexicon.ts";
-import type { Parsed, Ref } from "./nlu.ts";
+import type { AnswerRef, Parsed, Ref } from "./nlu.ts";
+export type { AnswerRef } from "./nlu.ts";
 
 export type Emotion = "happy" | "sad" | "think" | "surprised" | "neutral" | "excited" | "no" | "yes" | "laugh";
 
@@ -28,8 +27,6 @@ export interface Reply {
   /** Small talk (hello, name, thanks...). */
   social: boolean;
   understood: boolean;
-  /** Counts as the first exchange that opens the canvas. */
-  unlock: boolean;
   /** A created animal shows (or tries) this ability. */
   demonstrate?: { ability: Ability; can: Can };
   end?: boolean;
@@ -207,14 +204,14 @@ function over(s: Subject, f: (o: ObjectDef) => boolean | "some" | undefined): bo
 }
 
 // ---------------------------------------------------------------------------
-// Constraint checks (shared by questions and drawings)
+// Constraint checks (shared by questions and proposals)
 // ---------------------------------------------------------------------------
 
 export type Fail =
   | { type: "kind" }
   | { type: "disliked" }
   | { type: "prop"; prop: string; want: unknown }
-  | { type: "can"; ability: Ability; want: boolean; has: Can }
+  | { type: "can"; ability: Ability; want: boolean; has: Can | undefined }
   | { type: "use"; use: string };
 
 export function npcLikes(npc: NpcDef, id: string): boolean {
@@ -238,20 +235,20 @@ export function npcCan(npc: NpcDef, verb: string, thing?: string): boolean | und
   return undefined;
 }
 
-export function check(o: ObjectDef, c: Constraint, npc: NpcDef): { ok: boolean; fails: Fail[] } {
+export function check(o: ObjectDef | TalkThing, c: Constraint, npc: NpcDef): { ok: boolean; fails: Fail[] } {
   const fails: Fail[] = [];
   if (c.kind && !c.kind.includes(o.kind)) fails.push({ type: "kind" });
   else {
-    if (c.tag && !c.tag.some((t) => isA(o, t))) fails.push({ type: "kind" });
-    if (c.excludeDisliked && npcDislikes(npc, o.id)) fails.push({ type: "disliked" });
+    if (c.tag && !c.tag.some((t) => "labels" in o ? isA(o, t) : o.kind === t || o.tags.includes(t))) fails.push({ type: "kind" });
+    if (c.excludeDisliked && npcDislikes(npc, idOf(o))) fails.push({ type: "disliked" });
     for (const [k, v] of Object.entries(c.props ?? {})) if (prop(o, k) !== v) fails.push({ type: "prop", prop: k, want: v });
     for (const [a, want] of Object.entries(c.can ?? {}) as [Ability, boolean][]) {
-      const has = canDo(o, a);
+      const has = abilityOf(o, a);
       const able = has === true || has === "some";
       if (want ? !able : has !== false) fails.push({ type: "can", ability: a, want, has });
     }
     if (c.use) {
-      const usable = o.uses.includes(c.use) && (c.use !== "ride" || npcCan(npc, "ride", o.id) === true);
+      const usable = "uses" in o && o.uses.includes(c.use) && (c.use !== "ride" || npcCan(npc, "ride", o.id) === true);
       if (!usable) fails.push({ type: "use", use: c.use });
     }
   }
@@ -267,29 +264,29 @@ const PROP_WORD: Record<string, [string, string]> = {
   round: ["round", "not round"], soft: ["soft", "hard"]
 };
 
-/** One sentence about the wanted thing that the drawn thing gets wrong. Facts named in the order a child would ask. */
-function differenceClue(drawn: ObjectDef, target: ObjectDef, ctx: Ctx): { line: string; fact: string } | null {
+/** One sentence about the wanted thing that the proposal gets wrong. Facts named in the order a child would ask. */
+function differenceClue(proposed: ObjectDef, target: ObjectDef, ctx: Ctx): { line: string; fact: string } | null {
   const mine = ctx.challenge?.verb === "guess" ? "My animal" : "It";
   const isWord = mine === "It" ? "It's" : `${mine} is`;
   const cats = ["vegetable", "fruit", "sweets", "meal", "bird", "insect"];
   for (const c of cats) {
-    if (isA(target, c) && !isA(drawn, c)) return { line: c === "sweets" ? "I want something sweet." : `${mine === "It" ? "I want" : "It's"} ${c === "insect" ? "an insect" : c === "meal" ? "a meal" : `a ${c}`}${mine === "It" ? "." : "!"}`, fact: "category" };
+    if (isA(target, c) && !isA(proposed, c)) return { line: c === "sweets" ? "I want something sweet." : `${mine === "It" ? "I want" : "It's"} ${c === "insect" ? "an insect" : c === "meal" ? "a meal" : `a ${c}`}${mine === "It" ? "." : "!"}`, fact: "category" };
   }
   const tc = target.colors;
-  if (!target.anyColor && !tc.some((c) => drawn.colors.includes(c))) return { line: `${isWord} ${list(tc)}.`, fact: "color" };
+  if (!target.anyColor && !tc.some((c) => proposed.colors.includes(c))) return { line: `${isWord} ${list(tc)}.`, fact: "color" };
   if (target.kind === "animal") {
     for (const a of ["fly", "swim", "walk", "jump"] as Ability[]) {
       const t = canDo(target, a);
-      const d = canDo(drawn, a);
+      const d = canDo(proposed, a);
       const tAble = t === true || t === "some";
       const dAble = d === true || d === "some";
       if (tAble !== dAble) return { line: `${mine} ${tAble ? "can" : "can't"} ${a}.`, fact: `can:${a}` };
     }
-    if ((target.legs ?? 0) !== (drawn.legs ?? 0)) return { line: `${mine} has ${NUM_WORDS[target.legs ?? 0] ?? target.legs} legs.`, fact: "legs" };
+    if ((target.legs ?? 0) !== (proposed.legs ?? 0)) return { line: `${mine} has ${NUM_WORDS[target.legs ?? 0] ?? target.legs} legs.`, fact: "legs" };
   }
-  if (target.size !== drawn.size) return { line: target.size === "medium" ? `${mine} isn't big. ${mine} isn't small.` : `${isWord} ${target.size}.`, fact: "size" };
+  if (target.size !== proposed.size) return { line: target.size === "medium" ? `${mine} isn't big. ${mine} isn't small.` : `${isWord} ${target.size}.`, fact: "size" };
   for (const p of ["long", "round", "sweet", "cold"]) {
-    if (Boolean(prop(target, p)) !== Boolean(prop(drawn, p))) {
+    if (Boolean(prop(target, p)) !== Boolean(prop(proposed, p))) {
       const [y, n] = PROP_WORD[p];
       return { line: `${isWord} ${prop(target, p) ? y : n}.`, fact: p };
     }
@@ -326,7 +323,7 @@ function failLine(o: ObjectDef, f: Fail, ctx: Ctx): string {
   }
 }
 
-/** Riddle feedback: say what's right, then what's wrong ("A fish can swim, but it can't walk!"). */
+/** Riddle feedback: say what's right, then what's wrong ("A fish can swim, but it can't walk."). */
 function riddleFeedback(o: ObjectDef, c: Constraint, fails: Fail[]): string {
   const goods: string[] = [];
   for (const [a, want] of Object.entries(c.can ?? {}) as [Ability, boolean][]) {
@@ -337,61 +334,70 @@ function riddleFeedback(o: ObjectDef, c: Constraint, fails: Fail[]): string {
   if (!bad) return `${name}? Hmm, no.`;
   const badText = bad.want ? `it can't ${bad.ability}` : bad.has === "some" ? `it can ${bad.ability} a little` : `it can ${bad.ability}`;
   if (!goods.length) return `${name}? No... ${cap(badText)}!`;
-  return `${name} can ${list(goods)}, but ${badText}!`;
+  return `${name} can ${list(goods)}, but ${badText}.`;
 }
 
 // ---------------------------------------------------------------------------
-// Judging a drawing
+// Evaluating proposed answers
 // ---------------------------------------------------------------------------
 
 export interface Verdict {
   accept: boolean;
+  objectId?: string;
   lines: string[];
   emotion: Emotion;
-  reason: "ok" | "kind" | "disliked" | "prop" | "ability" | "use" | "wrong" | "unsupported" | "gift";
-  /** Facts the feedback gave away (not scored as discovery). */
+  reason: "ok" | "kind" | "disliked" | "prop" | "ability" | "use" | "wrong" | "unsupported" | "unknown" | "social";
+  /** Facts supplied by the feedback. */
   facts: string[];
 }
 
-export interface Drawn {
-  /** Library object, when the label is makeable. */
-  o?: ObjectDef;
-  /** The recognised model label. */
-  label: string;
+export function evaluateAnswer(ctx: Ctx, answer: AnswerRef): Verdict {
+  if (!ctx.challenge || ctx.creature || ctx.done) {
+    return { accept: false, lines: ["Oh, really?"], emotion: "think", reason: "social", facts: [] };
+  }
+  if (answer.kind === "activity") {
+    const gear = SPORT_GEAR[answer.thing] ?? [];
+    const verdicts = gear.map((id) => evaluateAnswer(ctx, { kind: "object", id }));
+    const verdict = verdicts.find((v) => v.accept) ?? verdicts[0];
+    if (verdict) return verdict;
+  }
+  if (answer.kind === "object") {
+    const o = maybeObj(answer.id);
+    if (o) return evaluateObject(ctx, ctx.challenge, o);
+  }
+  if (answer.kind === "talk") {
+    const t = talkThing(answer.word);
+    if (t?.fantasy) return { accept: false, lines: [`${cap(aTalk(t))}? Wow! But it isn't real!`], emotion: "laugh", reason: "unsupported", facts: [] };
+    if (t && ctx.challenge.accept && check(t, ctx.challenge.accept, ctx.npc).ok) {
+      return { accept: false, lines: [`${cap(aTalk(t))}? Good answer!`, "Can you think of another answer?"], emotion: "happy", reason: "unsupported", facts: [] };
+    }
+    if (t) {
+      if (ctx.challenge.verb === "eat" && npcDislikes(ctx.npc, t.word)) {
+        return { accept: false, lines: [`No, thank you. ${cap(I(ctx).I)} don't like ${generic(t)}.`], emotion: "no", reason: "unsupported", facts: ["dislikes"] };
+      }
+      return { accept: false, lines: ["No, it isn't."], emotion: "no", reason: "unsupported", facts: [] };
+    }
+  }
+  return { accept: false, lines: ["Hmm, I don't know that word."], emotion: "think", reason: "unknown", facts: [] };
 }
 
-export function judge(ctx: Ctx, d: Drawn): Verdict {
-  const ch = ctx.challenge;
+function evaluateObject(ctx: Ctx, ch: ChallengeDef, o: ObjectDef): Verdict {
   const who = I(ctx);
-  if (!d.o) {
-    const t = talkThing(d.label.replace(/-/g, " "));
-    const name = cap(t ? aTalk(t) : `${/^[aeiou]/.test(d.label) ? "an" : "a"} ${d.label.replace(/-/g, " ")}`);
-    if (t?.fantasy) return { accept: false, lines: [`${name}? Wow! But it isn't real!`], emotion: "laugh", reason: "unsupported", facts: [] };
-    return { accept: false, lines: [`${name}? Hmm... no, thank you.`], emotion: "think", reason: "unsupported", facts: [] };
-  }
-  const o = d.o;
-  if (ctx.creature) return creatureGift(ctx, o);
-  if (!ch || ctx.done) return gift(ctx, o);
-
   if (ch.target) {
     const target = obj(ch.target);
     if (o.id === target.id || ch.alternatives?.includes(o.id)) return accepted(ctx, o);
-    // Kind first: a bicycle for a hungry girl.
     if (o.kind !== target.kind && !(target.kind === "food" && o.kind === "drink")) {
       const v = ch.verb === "guess" ? null : ch.verb === "play" ? "play with" : ch.verb;
       const line = v ? `${shortName(o)}? ${cap(who.I)} can't ${v} ${aName(o)}!` : `${shortName(o)}? That's not an animal!`;
       return { accept: false, lines: [line], emotion: "laugh", reason: "kind", facts: [] };
     }
     if (npcDislikes(ctx.npc, o.id) && ch.verb !== "guess") {
-      return { accept: false, lines: [`${shortName(o)}? No, thank you. ${cap(who.I)} don't like ${generic(o)}.`], emotion: "no", reason: "disliked", facts: [] };
+      return { accept: false, lines: [`No, thank you. ${cap(who.I)} don't like ${generic(o)}.`], emotion: "no", reason: "disliked", facts: ["dislikes"] };
     }
     const diff = differenceClue(o, target, ctx);
-    const lines: string[] = [];
-    if (ch.verb === "guess") lines.push(`${shortName(o)}? ${close(o, target) ? "Close! But no." : "No, it isn't."}`);
-    else if (npcLikes(ctx.npc, o.id)) lines.push(`${shortName(o)}? ${cap(who.I)} like ${generic(o)}, but ${who.I} don't want ${generic(o)} today.`);
-    else lines.push(`${shortName(o)}? No, thank you.`);
+    const lines = [ch.verb === "guess" && close(o, target) ? "Close! But no." : "No, it isn't."];
     if (diff) lines.push(diff.line);
-    return { accept: false, lines, emotion: ch.verb === "guess" ? "think" : "no", reason: "wrong", facts: diff ? [diff.fact] : [] };
+    return { accept: false, lines, emotion: "no", reason: "wrong", facts: diff ? [diff.fact] : [] };
   }
 
   if (ch.accept) {
@@ -399,17 +405,21 @@ export function judge(ctx: Ctx, d: Drawn): Verdict {
     if (ok) return accepted(ctx, o);
     const first = fails[0];
     if (first.type === "kind") return { accept: false, lines: [`${shortName(o)}? ${failLine(o, first, ctx)}`], emotion: "laugh", reason: "kind", facts: [] };
-    if (first.type === "disliked") return { accept: false, lines: [`${shortName(o)}? No, thank you. ${failLine(o, first, ctx)}`], emotion: "no", reason: "disliked", facts: [] };
+    if (first.type === "disliked") return { accept: false, lines: [`No, thank you. ${failLine(o, first, ctx)}`], emotion: "no", reason: "disliked", facts: ["dislikes"] };
     if (first.type === "can") return { accept: false, lines: [riddleFeedback(o, ch.accept, fails)], emotion: "think", reason: "ability", facts: [] };
     if (first.type === "use") return { accept: false, lines: [`${shortName(o)}? ${failLine(o, first, ctx)}`], emotion: "no", reason: "use", facts: [] };
-    const props = fails.filter((f) => f.type === "prop") as Extract<Fail, { type: "prop" }>[];
-    const good = Object.entries(ch.accept.props ?? {}).filter(([k]) => !props.some((p) => p.prop === k)).map(([k, v]) => (v ? PROP_WORD[k]?.[0] ?? k : PROP_WORD[k]?.[1] ?? k));
+    if (first.type === "prop" && first.prop === "cold" && first.want === true && o.hot) {
+      return { accept: false, lines: ["No, thank you. I want something cold."], emotion: "no", reason: "prop", facts: ["cold"] };
+    }
+    const props = fails.filter((f) => f.type === "prop");
+    const desired = Object.entries(ch.accept.props ?? {});
+    const good = desired.filter(([k]) => !props.some((p) => p.prop === k)).map(([k, v]) => (v ? PROP_WORD[k]?.[0] ?? k : PROP_WORD[k]?.[1] ?? k));
     const bad = props.map((p) => (p.want ? PROP_WORD[p.prop]?.[0] ?? p.prop : PROP_WORD[p.prop]?.[1] ?? p.prop));
-    const name = o.article === "some" ? cap(o.name) : cap(o.name);
+    const name = cap(o.name);
     const line = good.length ? `${name} is ${list(good)}, but it isn't ${list(bad)}.` : `${name} isn't ${list(bad)}.`;
-    return { accept: false, lines: [line], emotion: "no", reason: "prop", facts: [] };
+    return { accept: false, lines: [line], emotion: "no", reason: "prop", facts: desired.map(([key]) => key) };
   }
-  return gift(ctx, o);
+  return { accept: false, lines: ["Hmm, no."], emotion: "think", reason: "wrong", facts: [] };
 }
 
 function close(a: ObjectDef, b: ObjectDef): boolean {
@@ -430,36 +440,47 @@ function accepted(ctx: Ctx, o: ObjectDef): Verdict {
     const parts = Object.entries(ch.accept.can).map(([a, want]) => (want ? `it can ${a}` : `it can't ${a}`));
     lines.push(`${shortName(o)}... ${list(parts)}!`);
   } else if (ch.type === "open" && npcLikes(ctx.npc, o.id)) lines.push(`I love ${generic(o)}!`);
-  return { accept: true, lines, emotion: "excited", reason: "ok", facts: [] };
+  return { accept: true, objectId: o.id, lines, emotion: "excited", reason: "ok", facts: [] };
 }
 
-function gift(ctx: Ctx, o: ObjectDef): Verdict {
-  const who = I(ctx);
-  if (o.kind === "food" || o.kind === "drink") {
-    if (npcDislikes(ctx.npc, o.id)) return { accept: false, lines: [`${shortName(o)}? No, thank you. ${cap(who.I)} don't like ${generic(o)}.`], emotion: "no", reason: "disliked", facts: [] };
-    if (npcLikes(ctx.npc, o.id)) return { accept: true, lines: [`${shortName(o)}! Thank you! ${cap(who.I)} love ${generic(o)}!`], emotion: "excited", reason: "gift", facts: [] };
-    return { accept: true, lines: [`${shortName(o)}? Oh, thank you!`], emotion: "happy", reason: "gift", facts: [] };
+export type ClassifiedTurn =
+  | { kind: "proposal"; answer: AnswerRef }
+  | { kind: "question" | "social" | "unknown" };
+
+export function classifyTurn(parsed: Parsed, ctx: Ctx): ClassifiedTurn {
+  if (parsed.answer && (parsed.intent === "guess" || parsed.intent === "want_yn")) {
+    if (!ctx.challenge || ctx.creature || ctx.done) return { kind: "social" };
+    if (!parsed.negative && (parsed.intent === "guess" || ctx.challenge.type !== "mystery")) {
+      return { kind: "proposal", answer: parsed.answer };
+    }
   }
-  if (npcLikes(ctx.npc, o.id)) return { accept: true, lines: [`${shortName(o)}! Wow! ${cap(who.I)} like ${generic(o)}!`], emotion: "excited", reason: "gift", facts: [] };
-  if (npcDislikes(ctx.npc, o.id)) return { accept: false, lines: [`${shortName(o)}? Eek! No, thank you!`], emotion: "surprised", reason: "disliked", facts: [] };
-  return { accept: true, lines: [`${shortName(o)}? Wow, thank you!`], emotion: "happy", reason: "gift", facts: [] };
-}
-
-function creatureGift(ctx: Ctx, food: ObjectDef): Verdict {
-  const c = ctx.creature!;
-  if ((food.kind === "food" || food.kind === "drink") && (c.eats ?? []).includes(food.id)) {
-    return { accept: true, lines: [`${shortName(food)}! Yum! I like ${generic(food)}!`], emotion: "excited", reason: "gift", facts: [] };
+  switch (parsed.intent) {
+    case "unknown": return { kind: "unknown" };
+    case "greet": case "thanks": case "bye": case "name": case "how_are_you":
+    case "repeat": case "dont_know": case "statement": case "yes": case "no":
+      return { kind: "social" };
+    default: return { kind: "question" };
   }
-  if (food.kind === "food") return { accept: false, lines: [`${shortName(food)}? Hmm... no, thanks. I eat ${list((c.eats ?? ["grass"]).map((e) => generic(e)))}.`], emotion: "no", reason: "disliked", facts: ["eats"] };
-  return { accept: true, lines: [`${shortName(food)}? Wow!`], emotion: "happy", reason: "gift", facts: [] };
 }
 
-// ---------------------------------------------------------------------------
+export function proposalReply(ctx: Ctx, p: Parsed, verdict: Verdict): Reply {
+  let lines = verdict.lines;
+  if (p.intent === "want_yn" && verdict.reason === "wrong" && ctx.challenge?.target) {
+    const who = I(ctx);
+    const id = p.answer?.kind === "object" ? p.answer.id : undefined;
+    const preference = id && npcLikes(ctx.npc, id) ? ` ${cap(who.I)} like ${generic(id)}, but ${who.I} don't want ${generic(id)} today.` : "";
+    lines = [`No, thank you.${preference}`, ...lines.slice(1)];
+  } else if (p.intent === "want_yn" && lines[0] === "No, it isn't.") {
+    lines = ["No, thank you.", ...lines.slice(1)];
+  }
+  return reply(lines, { relevant: true, emotion: verdict.emotion, facts: verdict.facts, understood: verdict.reason !== "unknown" });
+}
+
 // Answering
 // ---------------------------------------------------------------------------
 
 function reply(lines: string[], extra: Partial<Reply> = {}): Reply {
-  return { lines, emotion: "neutral", facts: [], relevant: false, social: false, understood: true, unlock: false, ...extra };
+  return { lines, emotion: "neutral", facts: [], relevant: false, social: false, understood: true, ...extra };
 }
 
 /** A corrected model of the question, said before the answer, when the student used a short or non-standard form. */
@@ -559,7 +580,7 @@ function answer(ctx: Ctx, p: Parsed): Reply {
     case "can_it_what": {
       if (s.kind !== "one") return s.kind === "set" ? reply(["That's the riddle! Many animals can do it."], { relevant: true }) : notAbout(ctx);
       const can = (["walk", "run", "jump", "swim", "fly", "climb"] as Ability[]).filter((a) => canDo(s.o, a) === true).slice(0, 3);
-      return reply([can.length ? `It can ${list(can)}.` : "Hmm, it can't do much!"], { relevant: true, emotion: "think", facts: can.map((a) => `can:${a}`), unlock: true });
+      return reply([can.length ? `It can ${list(can)}.` : "Hmm, it can't do much!"], { relevant: true, emotion: "think", facts: can.map((a) => `can:${a}`)});
     }
     case "can_it_yn": return canIt(ctx, p, s);
     case "is_it_yn": return isIt(ctx, p, s);
@@ -569,23 +590,23 @@ function answer(ctx: Ctx, p: Parsed): Reply {
       if (s.kind === "none") return notAbout(ctx);
       if (s.kind === "set") {
         const common = s.options.length ? s.options[0].colors.filter((c) => s.options.every((o) => !o.anyColor && o.colors.includes(c))) : [];
-        return reply([common.length ? `It's ${list(common)}.` : "Any color is OK!"], { relevant: true, emotion: "think", facts: ["color"], unlock: true });
+        return reply([common.length ? `It's ${list(common)}.` : "Any color is OK!"], { relevant: true, emotion: "think", facts: ["color"]});
       }
-      return reply([colorLine(s.o)], { relevant: true, emotion: "think", facts: ["color"], unlock: true });
+      return reply([colorLine(s.o)], { relevant: true, emotion: "think", facts: ["color"]});
     }
     case "what_size": {
       if (s.kind === "none") return notAbout(ctx);
       const v = over(s, (o) => o.size === "big");
       const sm = over(s, (o) => o.size === "small");
       const line = v === true ? "It's big!" : sm === true ? "It's small." : v === false && sm === false ? "It isn't big. It isn't small." : "It can be big or small!";
-      return reply([line], { relevant: true, emotion: "think", facts: ["size"], unlock: true });
+      return reply([line], { relevant: true, emotion: "think", facts: ["size"]});
     }
     case "what_shape": {
       if (s.kind === "none") return notAbout(ctx);
       const round = over(s, (o) => Boolean(o.round));
       const long = over(s, (o) => Boolean(o.long));
       const line = round === true ? "It's round." : long === true ? "It's long." : s.kind === "one" && s.o.looksLike ? s.o.looksLike : round === false && long === false ? "It isn't round. It isn't long." : "Many shapes are OK!";
-      return reply([line], { relevant: true, emotion: "think", facts: round === true ? ["round"] : long === true ? ["long"] : ["round", "long"], unlock: true });
+      return reply([line], { relevant: true, emotion: "think", facts: round === true ? ["round"] : long === true ? ["long"] : ["round", "long"]});
     }
     case "has_yn": return hasIt(ctx, p, s);
     case "how_many": return howMany(ctx, p, s);
@@ -596,20 +617,20 @@ function answer(ctx: Ctx, p: Parsed): Reply {
       if (p.place) {
         const water = o.tags.includes("water") || o.needsWater;
         const yes = /water|pond|sea|river|lake/.test(p.place) ? Boolean(water) : lives.includes(p.place.replace(/^the /, ""));
-        return reply([yes ? `Yes, it does. It lives in ${lives}.` : `No, it doesn't.`], { relevant: true, facts: ["lives"], unlock: true, emotion: yes ? "yes" : "no" });
+        return reply([yes ? `Yes, it does. It lives in ${lives}.` : `No, it doesn't.`], { relevant: true, facts: ["lives"], emotion: yes ? "yes" : "no" });
       }
-      return reply([`It lives in ${lives}.`], { relevant: true, facts: ["lives"], unlock: true, emotion: "think" });
+      return reply([`It lives in ${lives}.`], { relevant: true, facts: ["lives"], emotion: "think" });
     }
     case "what_eat": {
       if (s.kind !== "one" || !s.o.eats) return s.kind === "set" ? reply(["Many things!"], { relevant: true }) : notAbout(ctx);
       const pre = youIsCreature ? "I eat" : "It eats";
-      return reply([`${pre} ${list(s.o.eats.slice(0, 2).map(generic))}.`], { relevant: true, facts: ["eats"], unlock: true, emotion: "think" });
+      return reply([`${pre} ${list(s.o.eats.slice(0, 2).map(generic))}.`], { relevant: true, facts: ["eats"], emotion: "think" });
     }
     case "eat_yn": {
       if (s.kind !== "one" || !s.o.eats || !p.objects[0]) return notAbout(ctx);
       const id = p.objects[0].type === "object" ? p.objects[0].id : p.objects[0].word;
       const yes = s.o.eats.includes(id);
-      return reply([yes ? "Yes, it does!" : "No, it doesn't."], { relevant: true, facts: ["eats"], unlock: true, emotion: yes ? "yes" : "no" });
+      return reply([yes ? "Yes, it does!" : "No, it doesn't."], { relevant: true, facts: ["eats"], emotion: yes ? "yes" : "no" });
     }
     case "have_you_yn": {
       if (ctx.creature) return reply(["No, I don't! I'm an animal!"], { social: true, emotion: "laugh" });
@@ -620,7 +641,7 @@ function answer(ctx: Ctx, p: Parsed): Reply {
       const isTarget = active && s.kind === "one" && (s.o.id === id || (id === "ball" && s.o.tags.includes("ball")));
       const lines = [has ? `Yes, ${who.I} ${who.do}.` : `No, ${who.I} ${who.dont}.`];
       if (!has && isTarget && ch!.verb !== "guess") lines.push(`${cap(who.I)} want one!`);
-      return reply(lines, { relevant: true, emotion: has ? "yes" : "sad", facts: isTarget ? ["identity"] : [], unlock: isTarget });
+      return reply(lines, { relevant: true, emotion: has ? "yes" : "sad", facts: isTarget ? ["identity"] : []});
     }
     case "have_you_what":
       if (ctx.creature) return reply(["Nothing! I'm an animal!"], { social: true, emotion: "laugh" });
@@ -630,17 +651,15 @@ function answer(ctx: Ctx, p: Parsed): Reply {
       if (ctx.creature) return reply([`I'm ${aName(ctx.creature)}!`], { social: true });
       if (!ch) return reply(["Hmm? What do you mean?"], { understood: false, emotion: "think" });
       if (ch.type === "mystery" || ch.type === "investigation") {
-        if (!p.text.match(/hint|clue|look like/) && ch.type === "mystery") return reply(["That's a secret! Ask me questions.", ch.clue?.line ?? ""].filter(Boolean), { relevant: true, facts: ch.clue?.facts ?? [], unlock: true, emotion: "think" });
+        if (!p.text.match(/hint|clue|look like/) && ch.type === "mystery") return reply(["That's a secret! Ask me questions.", ch.clue?.line ?? ""].filter(Boolean), { relevant: true, facts: ch.clue?.facts ?? [], emotion: "think" });
       }
-      return reply([ch.clue?.line ?? ch.want.line], { relevant: true, facts: ch.clue?.facts ?? [], unlock: true, emotion: "think" });
+      return reply([ch.clue?.line ?? ch.want.line], { relevant: true, facts: ch.clue?.facts ?? [], emotion: "think" });
     }
-    case "guess": return guess(ctx, p, s);
+    case "guess": return chatGuess(ctx, p);
     case "repeat":
       return reply(ctx.last.length ? ctx.last : ["Hello!"], { social: true, emotion: "neutral" });
     case "dont_know":
       return reply(["That's OK! Take your time."], { social: true, emotion: "happy" });
-    case "offer":
-      return reply(active ? ["Really? Thank you!"] : ["Oh, thank you!"], { social: true, emotion: "happy" });
     case "statement": return statement(ctx, p);
     case "yes":
       return reply(["OK!"], { social: true, emotion: "happy" });
@@ -742,7 +761,7 @@ function likeWhat(ctx: Ctx, p: Parsed): Reply {
   if (cat === "any") {
     if (ctx.npc.likes.summary) {
       const rel = relatedCats(ctx);
-      return reply([ctx.npc.likes.summary], { relevant: true, emotion: "happy", facts: rel.length ? [`likes:${rel[0]}`] : [], unlock: rel.length > 0 });
+      return reply([ctx.npc.likes.summary], { relevant: true, emotion: "happy", facts: rel.length ? [`likes:${rel[0]}`] : []});
     }
     cat = relatedCats(ctx)[0] ?? "food";
   }
@@ -755,7 +774,7 @@ function likeWhat(ctx: Ctx, p: Parsed): Reply {
   const pronoun = who.I === "we" ? "We" : "I";
   let line = `${pronoun} like ${list(shown.map((x) => (cat === "subject" || cat === "color" || cat === "sports" || cat === "activity" ? x : generic(x))))}!`;
   if (who.I === "we" && ctx.challenge?.partners?.length && cat === "sports") line = `I like ${shown[0]}! ${cap(ctx.challenge.partners[0])} likes ${shown[0]}, too.`;
-  return reply([line], { relevant: true, emotion: "happy", facts, unlock: rel });
+  return reply([line], { relevant: true, emotion: "happy", facts});
 }
 
 function likeYn(ctx: Ctx, p: Parsed): Reply {
@@ -791,21 +810,21 @@ function likeYn(ctx: Ctx, p: Parsed): Reply {
     const rel = relatedCats(ctx).includes(cat);
     const catWord = cat === "sweets" ? "sweets" : cat === "sports" ? "sports" : cat === "vegetable" ? "vegetables" : cat === "fruit" ? "fruit" : cat === "animal" ? "animals" : cat;
     return reply([yes ? `Yes, ${who.I} ${who.do}! ${cap(who.I)} like ${catWord}.` : disliked.length ? `No, ${who.I} ${who.dont}.` : `They're OK.`], {
-      relevant: true, emotion: yes ? "yes" : "no", facts: rel ? [`likes:${cat}`] : [], unlock: rel
+      relevant: true, emotion: yes ? "yes" : "no", facts: rel ? [`likes:${cat}`] : []
     });
   } else if (p.verb) {
     id = p.verb;
     const act = ctx.npc.likes.activity.includes(p.verb) || ctx.npc.likes.sports.some((s2) => s2.startsWith(p.verb!));
-    return reply([act ? `Yes, ${who.I} ${who.do}!` : `It's OK.`], { relevant: true, emotion: act ? "yes" : "neutral", unlock: relatedCats(ctx).includes("activity") });
+    return reply([act ? `Yes, ${who.I} ${who.do}!` : `It's OK.`], { relevant: true, emotion: act ? "yes" : "neutral"});
   }
   if (!id) return reply(["Do I like it? Hmm..."], { understood: false, emotion: "think" });
   const liked = npcLikes(ctx.npc, id);
   const disliked = npcDislikes(ctx.npc, id);
   const relevantThing = isRelevantThing(ctx, id);
   const facts = relevantThing ? [disliked ? "dislikes" : `likes:${id}`] : [];
-  if (liked) return reply([`Yes, ${who.I} ${who.do}! ${cap(who.I)} like ${word}.`], { relevant: true, emotion: "yes", facts, unlock: relevantThing });
-  if (disliked) return reply([`No, ${who.I} ${who.dont}. ${cap(who.I)} don't like ${word}.`], { relevant: true, emotion: "no", facts, unlock: relevantThing });
-  return reply([/s$/.test(word) ? "They're OK." : "It's OK."], { relevant: true, emotion: "neutral", facts, unlock: relevantThing });
+  if (liked) return reply([`Yes, ${who.I} ${who.do}! ${cap(who.I)} like ${word}.`], { relevant: true, emotion: "yes", facts});
+  if (disliked) return reply([`No, ${who.I} ${who.dont}. ${cap(who.I)} don't like ${word}.`], { relevant: true, emotion: "no", facts});
+  return reply([/s$/.test(word) ? "They're OK." : "It's OK."], { relevant: true, emotion: "neutral", facts});
 }
 
 function isRelevantThing(ctx: Ctx, id: string): boolean {
@@ -837,76 +856,41 @@ function wantWhat(ctx: Ctx, p: Parsed): Reply {
   const cat = p.categories.find((c) => c !== "food" && c !== "drink");
   if (cat && s.kind === "one") {
     if (isA(s.o, cat)) {
-      if (ch.type === "investigation" || ch.type === "mystery") return reply(["That's a secret! Ask me questions."], { relevant: true, emotion: "laugh", unlock: true, facts: ["category"] });
-      return reply([ch.want.line], { relevant: true, emotion: "think", facts: ch.want.facts, unlock: true });
+      if (ch.type === "investigation" || ch.type === "mystery") return reply(["That's a secret! Ask me questions."], { relevant: true, emotion: "laugh", facts: ["category"] });
+      return reply([ch.want.line], { relevant: true, emotion: "think", facts: ch.want.facts});
     }
-    return reply([`Not ${cat === "vegetable" ? "vegetables" : cat}. ${ch.want.line}`], { relevant: true, emotion: "no", facts: ch.want.facts, unlock: true });
+    return reply([`Not ${cat === "vegetable" ? "vegetables" : cat}. ${ch.want.line}`], { relevant: true, emotion: "no", facts: ch.want.facts});
   }
   if (ch.want.aspects.includes(aspect) || aspect === "thing") {
-    return reply([ch.want.line], { relevant: true, emotion: "think", facts: ch.want.facts, unlock: true });
+    return reply([ch.want.line], { relevant: true, emotion: "think", facts: ch.want.facts});
   }
   const not: Record<string, string> = { eat: "not hungry", drink: "not thirsty", ride: "", play: "", do: "" };
   const prefix = not[aspect] ? `${cap(who.I)}'m ${not[aspect]}. `.replace("We'm", "We're") : "";
-  return reply([`${prefix}${ch.want.line}`], { relevant: true, emotion: "think", facts: ch.want.facts, unlock: true });
+  return reply([`${prefix}${ch.want.line}`], { relevant: true, emotion: "think", facts: ch.want.facts});
 }
 
 function wantYn(ctx: Ctx, p: Parsed): Reply {
   const who = I(ctx);
   const ch = ctx.challenge;
-  const r = p.objects[0];
+  const answer = p.answer;
   if (ctx.creature) {
-    if (r && r.type === "object" && (ctx.creature.eats ?? []).includes(r.id)) return reply(["Yes! Yum!"], { relevant: true, emotion: "excited", facts: ["eats"] });
-    return reply(["Hmm, no thanks!"], { relevant: true, emotion: "no" });
+    if (answer?.kind === "object" && (ctx.creature.eats ?? []).includes(answer.id)) {
+      return reply([`I like ${generic(answer.id)}!`], { social: true, emotion: "happy" });
+    }
+    return reply(["Hmm, no thanks!"], { social: true, emotion: "no" });
   }
   if (!ch || ctx.done) {
-    if (r) return reply([npcLikes(ctx.npc, r.type === "object" ? r.id : r.word) ? "Yes, please!" : "No, thank you."], { social: true, emotion: "neutral" });
-    return reply(["No, thank you. I'm happy!"], { social: true, emotion: "happy" });
+    const id = answer?.kind === "object" ? answer.id : answer?.kind === "activity" ? answer.thing : answer?.word;
+    return reply([id && npcLikes(ctx.npc, id) ? `I like ${generic(id)}!` : "No, thank you."], { social: true, emotion: "happy" });
   }
-  const s = subjectOf(ctx);
-  // "Do you want to play soccer?" - a sport stands for its equipment.
-  if (!r && p.sport) {
-    const gear = SPORT_GEAR[p.sport] ?? [];
-    const yes = s.kind === "one" ? gear.includes(s.o.id) : s.kind === "set" ? s.options.some((o) => gear.includes(o.id)) : false;
-    if (yes) return reply([`Yes! ${cap(who.I)} want to play ${p.sport}!`], { relevant: true, emotion: "excited", facts: ["sport", "identity"], unlock: true });
-    const liked = npcLikes(ctx.npc, p.sport);
-    return reply([liked ? `${cap(who.I)} like ${p.sport}, but not today.` : `No, ${who.I} ${who.dont}.`], { relevant: true, emotion: "no", facts: ["sport"], unlock: true });
+  if (ch.type === "mystery" && answer) {
+    return reply(["Ha ha! No. I'm thinking of an animal. Ask me about it!"], { relevant: true, emotion: "laugh" });
   }
-  if (!r) {
-    if (p.verb) {
-      const v = p.verb;
-      const yes = v === ch.verb || (ch.verb === "play" && v === "play") || (ch.verb === "eat" && v === "eat");
-      return reply([yes ? `Yes, ${who.I} ${who.do}!` : `No, ${who.I} ${who.dont}. ${ch.want.line}`], { relevant: true, emotion: yes ? "yes" : "no", facts: ["want"], unlock: true });
-    }
-    return reply([ch.want.line], { relevant: true, emotion: "think", facts: ch.want.facts, unlock: true });
+  if (p.verb) {
+    const yes = p.verb === ch.verb;
+    return reply([yes ? `Yes, ${who.I} ${who.do}!` : `No, ${who.I} ${who.dont}. ${ch.want.line}`], { relevant: true, emotion: yes ? "yes" : "no", facts: ["want"] });
   }
-  if (ch.type === "mystery") return reply(["Ha ha! No. I'm thinking of an animal. Ask me about it!"], { relevant: true, emotion: "laugh", unlock: true });
-  const id = r.type === "object" ? r.id : r.word;
-  if (s.kind === "one") {
-    if (s.o.id === id || ch.alternatives?.includes(id)) {
-      return reply([`Yes! ${cap(who.I)} want ${refName(r)}!`], { relevant: true, emotion: "excited", facts: ["identity"], unlock: true });
-    }
-    const t = r.type === "object" ? obj(r.id) : talkThing(r.word);
-    const kindMatch = t && (t.kind === s.o.kind || (s.o.kind === "food" && t.kind === "drink"));
-    if (!kindMatch) return reply([`${refShort(r)}? No!`, ch.want.line], { relevant: true, emotion: "laugh", facts: ch.want.facts, unlock: true });
-    if (npcDislikes(ctx.npc, id)) return reply([`No, thank you. ${cap(who.I)} don't like ${generic(r)}.`], { relevant: true, emotion: "no", facts: ["dislikes"], unlock: true });
-    if (npcLikes(ctx.npc, id)) return reply([`No, thank you. ${cap(who.I)} like ${generic(r)}, but ${who.I} don't want ${generic(r)} today.`], { relevant: true, emotion: "no", unlock: true });
-    return reply(["No, thank you."], { relevant: true, emotion: "no", unlock: true });
-  }
-  if (s.kind === "set") {
-    if (r.type === "object") {
-      const o = obj(r.id);
-      const { ok, fails } = check(o, ch.accept!, ctx.npc);
-      if (ok) return reply([ch.verb === "ride" ? `Yes! ${cap(who.I)} can ride ${aName(o)}!` : `Yes, please! ${shortName(o)} is great!`], { relevant: true, emotion: "excited", facts: ["identity"], unlock: true });
-      return reply([`No, thank you. ${failLine(o, fails[0], ctx)}`], { relevant: true, emotion: "no", unlock: true });
-    }
-    const t = talkThing(r.word);
-    if (!t) return reply(["Hmm, I don't know."], { relevant: true, emotion: "think" });
-    if (ch.accept?.excludeDisliked && npcDislikes(ctx.npc, t.word)) return reply([`No, thank you. ${cap(who.I)} don't like ${t.plural}.`], { relevant: true, emotion: "no", facts: ["dislikes"], unlock: true });
-    const kindOk = !ch.accept?.kind || ch.accept.kind.includes(t.kind as never);
-    const propsOk = Object.entries(ch.accept?.props ?? {}).every(([k, v]) => prop(t, k) === v);
-    return reply([kindOk && propsOk ? "Yes! That sounds good!" : "Hmm, no thank you."], { relevant: true, emotion: kindOk && propsOk ? "yes" : "no", unlock: true });
-  }
-  return reply(["No, thank you."], { relevant: true, emotion: "no" });
+  return reply([ch.want.line], { relevant: true, emotion: "think", facts: ch.want.facts });
 }
 
 function canYou(ctx: Ctx, p: Parsed): Reply {
@@ -926,10 +910,10 @@ function canYou(ctx: Ctx, p: Parsed): Reply {
   const v = verb === "cycle" ? "ride" : verb === "skate" && !thing ? "skate" : verb;
   const ans = npcCan(ctx.npc, v, thing);
   const rel = ctx.challenge?.verb === "ride" && v === "ride" || ctx.challenge?.verb === "play" && v === "play";
-  if (ans === true) return reply([`Yes, ${who.I} can!`], { relevant: true, emotion: "yes", facts: rel ? [`can:${v}:${thing ?? ""}`] : [], unlock: rel });
+  if (ans === true) return reply([`Yes, ${who.I} can!`], { relevant: true, emotion: "yes", facts: rel ? [`can:${v}:${thing ?? ""}`] : []});
   if (ans === false) {
     const why = v === "fly" ? ` ${who.I === "we" ? "We're" : "I'm"} not a bird!` : v === "drive" && ctx.npc.age === "child" ? ` ${who.I === "we" ? "We're" : "I'm"} a kid!` : "";
-    return reply([`No, ${who.I} can't.${why}`], { relevant: true, emotion: "no", facts: rel ? [`can:${v}:${thing ?? ""}`] : [], unlock: rel });
+    return reply([`No, ${who.I} can't.${why}`], { relevant: true, emotion: "no", facts: rel ? [`can:${v}:${thing ?? ""}`] : []});
   }
   return reply([`Hmm... a little!`], { relevant: true, emotion: "think" });
 }
@@ -948,9 +932,9 @@ function canIt(ctx: Ctx, p: Parsed, s: Subject): Reply {
   if (s.kind === "none") return notAbout(ctx);
   const v = over(s, (o) => canDo(o, verb));
   if (v === undefined) return notAbout(ctx);
-  if (v === "mixed") return reply(["Hmm... maybe! Many answers are OK."], { relevant: true, emotion: "think", facts: [`can:${verb}`], unlock: true });
+  if (v === "mixed") return reply(["Hmm... maybe! Many answers are OK."], { relevant: true, emotion: "think", facts: [`can:${verb}`]});
   const line = v === true ? "Yes, it can." : v === "some" ? "Yes, a little." : "No, it can't.";
-  return reply([line], { relevant: true, emotion: v ? "yes" : "no", facts: [`can:${verb}`], unlock: true });
+  return reply([line], { relevant: true, emotion: v ? "yes" : "no", facts: [`can:${verb}`]});
 }
 
 function isIt(ctx: Ctx, p: Parsed, s: Subject): Reply {
@@ -974,7 +958,7 @@ function isIt(ctx: Ctx, p: Parsed, s: Subject): Reply {
   // "Is it a fruit or a vegetable?"
   if (p.either && p.categories.length >= 2) {
     const trueOne = p.categories.find((c) => over(s, (o) => isA(o, c)) === true);
-    return reply([trueOne ? `It's ${articleFor(trueOne)} ${trueOne}.` : "Neither!"], { relevant: true, emotion: "think", facts: ["category"], unlock: true });
+    return reply([trueOne ? `It's ${articleFor(trueOne)} ${trueOne}.` : "Neither!"], { relevant: true, emotion: "think", facts: ["category"]});
   }
   if (p.either && p.adjectives.length >= 2 && p.adjectives.every((a) => a.prop === "size")) {
     return answer(ctx, { ...p, intent: "what_size" });
@@ -1015,7 +999,7 @@ function isIt(ctx: Ctx, p: Parsed, s: Subject): Reply {
       emotion = v === true ? "yes" : v === false ? "no" : "think";
     }
   } else return reply(["Is it what?"], { understood: false, emotion: "think" });
-  return reply(lines, { relevant: true, emotion, facts, unlock: true });
+  return reply(lines, { relevant: true, emotion, facts});
 }
 
 function hasIt(ctx: Ctx, p: Parsed, s: Subject): Reply {
@@ -1031,7 +1015,7 @@ function hasIt(ctx: Ctx, p: Parsed, s: Subject): Reply {
   const v = over(s, (o) => hasPart(o, part, p.number));
   const you = Boolean(ctx.creature);
   const line = v === "mixed" ? "It can! Many answers are OK." : v ? (you ? "Yes, I do!" : "Yes, it does.") : you ? "No, I don't." : "No, it doesn't.";
-  return reply([line], { relevant: true, emotion: v === true ? "yes" : v === false ? "no" : "think", facts: [`has:${part}`], unlock: true });
+  return reply([line], { relevant: true, emotion: v === true ? "yes" : v === false ? "no" : "think", facts: [`has:${part}`]});
 }
 
 function howMany(ctx: Ctx, p: Parsed, s: Subject): Reply {
@@ -1046,47 +1030,19 @@ function howMany(ctx: Ctx, p: Parsed, s: Subject): Reply {
   const word = part === "tail" ? "tails" : part;
   const sub = ctx.creature ? "I have" : "It has";
   const line = n === 0 ? `${sub} no ${word}!` : `${sub} ${NUM_WORDS[n] ?? n} ${n === 1 ? word.replace(/s$/, "") : word}.`;
-  return reply([line], { relevant: !p.named, social: Boolean(p.named), emotion: "think", facts: p.named ? [] : [part === "legs" ? "legs" : `has:${part}`], unlock: !p.named });
+  return reply([line], { relevant: !p.named, social: Boolean(p.named), emotion: "think", facts: p.named ? [] : [part === "legs" ? "legs" : `has:${part}`]});
 }
 
-function guess(ctx: Ctx, p: Parsed, s: Subject): Reply {
-  const r = p.objects[0];
-  if (!r) return reply(["Hmm?"], { understood: false });
-  const id = r.type === "object" ? r.id : r.word;
+function chatGuess(ctx: Ctx, p: Parsed): Reply {
+  const answer = p.answer;
+  if (!answer || answer.kind === "activity") return reply(["Hmm?"], { understood: false });
   if (ctx.creature) {
-    return reply([ctx.creature.id === id ? `Yes! I'm ${aName(ctx.creature)}!` : `No! I'm ${aName(ctx.creature)}!`], { social: true, emotion: "laugh" });
+    const yes = answer.kind === "object" && ctx.creature.id === answer.id;
+    return reply([`${yes ? "Yes" : "No"}! I'm ${aName(ctx.creature)}!`], { social: true, emotion: "laugh" });
   }
-  if (s.kind === "none") {
-    return reply([`${refShort(r)}? ${npcLikes(ctx.npc, id) ? "I like it!" : "Hmm."}`], { social: true, emotion: "think" });
-  }
-  const ch = ctx.challenge!;
-  if (s.kind === "one") {
-    if (s.o.id === id || ch.alternatives?.includes(id)) {
-      return reply([ch.verb === "guess" ? "Yes, it is! Can you draw it?" : `Yes! ${cap(I(ctx).I)} want ${refName(r)}!`], { relevant: true, emotion: "excited", facts: ["identity"], unlock: true });
-    }
-    if (ch.type === "specific" || ch.type === "investigation") {
-      if (ch.verb === "eat" && npcDislikes(ctx.npc, id)) return reply([`No, it isn't. ${cap(I(ctx).I)} don't like ${generic(r)}!`], { relevant: true, emotion: "no", facts: ["dislikes"], unlock: true });
-    }
-    return reply(["No, it isn't."], { relevant: true, emotion: "no", facts: [`not:${id}`], unlock: true });
-  }
-  // A set: any satisfying thing is right.
-  if (r.type === "object") {
-    const o = obj(r.id);
-    const { ok, fails } = check(o, ch.accept!, ctx.npc);
-    if (ok) return reply([ch.type === "riddle" ? `Yes! ${shortName(o)} is a good answer! Can you draw it?` : `Yes! ${shortName(o)} is OK!`], { relevant: true, emotion: "excited", facts: ["identity"], unlock: true });
-    const first = fails[0];
-    const line = first.type === "can" ? riddleFeedback(o, ch.accept!, fails) : `No... ${failLine(o, first, ctx)}`;
-    return reply([line], { relevant: true, emotion: "no", unlock: true });
-  }
-  const t = talkThing(r.word);
-  if (t && ch.accept?.can) {
-    const okAll = Object.entries(ch.accept.can).every(([a, want]) => {
-      const v = t.can?.[a as Ability];
-      return v === undefined ? true : want ? v === true || v === "some" : v === false;
-    });
-    return reply([okAll ? `${cap(aTalk(t))}? Yes, good answer! But can you draw something?` : `${cap(aTalk(t))}? Hmm, no.`], { relevant: true, emotion: okAll ? "happy" : "no", unlock: true });
-  }
-  return reply([`${refShort(r)}? Hmm... maybe!`], { relevant: true, emotion: "think", unlock: true });
+  if (ctx.challenge && !ctx.done) return reply(["What do you think it is?"], { relevant: true, emotion: "think" });
+  const id = answer.kind === "object" ? answer.id : answer.word;
+  return reply([`${cap(withArticle(id))}? ${npcLikes(ctx.npc, id) ? "I like it!" : "Hmm."}`], { social: true, emotion: "think" });
 }
 
 function statement(ctx: Ctx, p: Parsed): Reply {

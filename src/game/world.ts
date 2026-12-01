@@ -186,8 +186,6 @@ export class Creature extends Mover {
   rider: Resident | null = null;
   private nextThink = 1 + Math.random() * 3;
   readonly uid: string;
-  /** Clock time it was created (oldest leftovers fade first). */
-  born = 0;
   constructor(readonly def: ObjectDef, scale: number, at: P, uid: string) {
     super();
     this.animal = new Animal(def.id, scale);
@@ -263,8 +261,6 @@ export class Prop {
   area: Area = "town";
   holder: Resident | null = null;
   rider: Resident | null = null;
-  /** A leftover (not used by anyone). */
-  leftover = false;
   vel = new THREE.Vector3();
   physics = false;
   /** 0..1 how much is left (food, drink). */
@@ -272,19 +268,15 @@ export class Prop {
   /** Held orientation: tilt toward the mouth, spin around the hand. */
   tilt = 0;
   spin = 0;
-  /** Long things left lying around rest on their side. */
-  lie = false;
-  readonly born: number;
   /** Path for vehicles. */
   path: P[] = [];
   speed = 3;
   readonly uid: string;
-  constructor(readonly def: ObjectDef, uid: string, born: number) {
+  constructor(readonly def: ObjectDef, uid: string) {
     this.model = makeModel(def.id);
     this.object = this.model.root;
     this.shadow = blobShadow(Math.max(0.12, this.model.radius * 0.9));
     this.uid = uid;
-    this.born = born;
   }
   get pos(): P {
     return { x: this.x, z: this.z };
@@ -374,7 +366,7 @@ export class World {
   }
 
   spawnProp(def: ObjectDef, at: P & { y?: number }, area: Area): Prop {
-    const p = new Prop(def, this.nextUid("p"), this.clock.t);
+    const p = new Prop(def, this.nextUid("p"));
     p.x = at.x;
     p.z = at.z;
     p.y = at.y ?? 0;
@@ -388,7 +380,6 @@ export class World {
     const scale = def.id === "whale" ? 0.6 : def.id === "elephant" || def.id === "giraffe" ? 0.85 : 1;
     const c = new Creature(def, scale, at, this.nextUid("c"));
     c.area = area;
-    c.born = this.clock.t;
     this.creatures.push(c);
     this.engine.scene.add(c.object, c.shadow);
     return c;
@@ -550,7 +541,7 @@ export class World {
         if (crank) crank.rotation.z -= step / 0.32;
       }
       p.object.position.set(p.x, p.y, p.z);
-      if (!p.physics) p.object.rotation.set(0, p.heading - (p.def.id === "bicycle" || p.def.id === "skateboard" || p.def.id === "car" || p.def.id === "sailboat" ? Math.PI / 2 : 0), p.lie ? Math.PI / 2 : 0, "YXZ");
+      if (!p.physics) p.object.rotation.set(0, p.heading - (p.def.id === "bicycle" || p.def.id === "skateboard" || p.def.id === "car" || p.def.id === "sailboat" ? Math.PI / 2 : 0), 0, "YXZ");
       p.shadow.position.set(p.x, 0.02, p.z);
     }
     this.town.update(dt, t);

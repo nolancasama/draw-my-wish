@@ -60,8 +60,6 @@ export interface ChallengeDef {
   opening: string[];
   /** When the player comes back before it's solved. */
   revisit: string[];
-  /** The canvas opens only after the player asks a first useful question. */
-  requiresExchange: boolean;
   /** One particular answer. */
   target?: string;
   alternatives?: string[];
@@ -158,7 +156,6 @@ export const NPCS: NpcDef[] = [
       verb: "eat",
       opening: ["I'm hungry..."],
       revisit: ["I'm still hungry..."],
-      requiresExchange: true,
       target: "broccoli",
       want: { line: "Well... I want to eat a vegetable.", aspects: ["eat", "thing", "do", "any"], facts: ["want", "category"] },
       clue: { line: "It looks like a little tree!", facts: ["looks"] },
@@ -197,7 +194,6 @@ export const NPCS: NpcDef[] = [
       verb: "eat",
       opening: ["Oh, I'm so hungry!", "The fridge is empty. I want to eat something!"],
       revisit: ["I'm still so hungry..."],
-      requiresExchange: false,
       accept: { kind: ["food"], excludeDisliked: true },
       want: { line: "Something to eat! Anything is OK.", aspects: ["eat", "thing", "do", "any"], facts: ["want"] },
       clue: { line: "I'm hungry! Any food is OK... but not everything!", facts: [] },
@@ -236,7 +232,6 @@ export const NPCS: NpcDef[] = [
       verb: "ride",
       opening: ["I'm bored..."],
       revisit: ["I'm still bored..."],
-      requiresExchange: true,
       accept: { use: "ride" },
       want: { line: "I want to ride something!", aspects: ["do", "thing", "ride", "play", "any"], facts: ["want"] },
       clue: { line: "I want to ride something fun!", facts: ["want"] },
@@ -274,7 +269,6 @@ export const NPCS: NpcDef[] = [
       verb: "play",
       opening: ["We want to play...", "But we have nothing."],
       revisit: ["We're still waiting..."],
-      requiresExchange: true,
       target: "soccer ball",
       want: { line: "We want to play a sport!", aspects: ["do", "play", "thing", "any"], facts: ["want"] },
       clue: { line: "It's a ball. You can kick it!", facts: ["category", "use"] },
@@ -319,12 +313,11 @@ export const NPCS: NpcDef[] = [
     challenge: {
       type: "specific",
       verb: "play",
-      opening: ["I'm a musician.", "I want to play the guitar!"],
-      revisit: ["I want to play the guitar..."],
-      requiresExchange: false,
+      opening: ["I'm a musician.", "I want to play music!"],
+      revisit: ["I still want to play music..."],
       target: "guitar",
-      want: { line: "I want to play the guitar!", aspects: ["do", "play", "thing", "any"], facts: ["want", "identity"] },
-      clue: { line: "A guitar! It has strings.", facts: ["identity"] },
+      want: { line: "I want to play an instrument!", aspects: ["do", "play", "thing", "any"], facts: ["want", "category"] },
+      clue: { line: "It has strings!", facts: ["has:strings"] },
       success: "{Obj}! Thank you! Listen!",
       picnic: "music"
     }
@@ -351,7 +344,6 @@ export const NPCS: NpcDef[] = [
       verb: "eat",
       opening: ["Phew! It's so hot today.", "I want something cold and sweet."],
       revisit: ["It's still so hot! Something cold and sweet, please."],
-      requiresExchange: false,
       accept: { kind: ["food", "drink"], props: { cold: true, sweet: true } },
       want: { line: "I want something cold and sweet!", aspects: ["eat", "drink", "thing", "do", "any"], facts: ["want", "cold", "sweet"] },
       clue: { line: "Something cold and sweet!", facts: ["cold", "sweet"] },
@@ -380,7 +372,6 @@ export const NPCS: NpcDef[] = [
       verb: "guess",
       opening: ["The pond is so quiet...", "Let's play a riddle game!", "It can swim.", "It can walk.", "It can't fly.", "What is it?"],
       revisit: ["Here's my riddle again!", "It can swim.", "It can walk.", "It can't fly.", "What is it?"],
-      requiresExchange: false,
       accept: { kind: ["animal"], can: { swim: true, walk: true, fly: false } },
       want: { line: "Guess my riddle! It can swim, it can walk, and it can't fly.", aspects: ["thing", "do", "any", "play"], facts: [] },
       clue: { line: "It can swim. It can walk. It can't fly!", facts: [] },
@@ -409,7 +400,6 @@ export const NPCS: NpcDef[] = [
       verb: "guess",
       opening: ["Hello, dear.", "I'm thinking of an animal.", "Can you guess it? Ask me questions!"],
       revisit: ["I'm still thinking of my animal. Ask me questions!"],
-      requiresExchange: true,
       target: "penguin",
       want: { line: "Guess my animal! Ask me questions about it.", aspects: ["thing", "do", "any", "play"], facts: ["category"] },
       clue: { line: "It lives in cold places!", facts: ["lives"] },
@@ -417,7 +407,7 @@ export const NPCS: NpcDef[] = [
       picnic: "pond2"
     }
   },
-  // ---- Ambient residents: no task, but happy to talk (and to receive a drawing) ----
+  // ---- Ambient residents ----
   {
     id: "ben",
     name: "Ben",

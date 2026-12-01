@@ -1,11 +1,8 @@
 /**
- * The object library: everything a drawing can become.
+ * The object library: things that can appear in the world after a correct answer.
  *
- * Every entry is (1) a category the sketch model really recognises (`labels`,
- * verified against the model file by objects.test.ts), (2) described by curated
- * properties the conversation engine answers from, and (3) given at least one
- * implemented use (world/behaviors.ts) and a 3D model (world/models.ts).
- * Recognised labels that are not in the library are "can't make that yet".
+ * Every entry has properties the conversation engine answers from, at least
+ * one use, and a 3D model in world/models.ts or world/animals.ts.
  *
  * Animal abilities are kid-level common knowledge, editable by teachers:
  * true = yes, false = no, "some" = "a little" (technically yes, not typical).
@@ -30,7 +27,7 @@ export const ABILITIES: readonly Ability[] = ["walk", "run", "jump", "swim", "fl
 export interface ObjectDef {
   /** Library id: the English word the game says ("turtle", "juice"). */
   id: string;
-  /** Sketch-model labels that make this object. */
+  /** Additional labels available to the conversation lexicon. */
   labels: string[];
   /** Singular display name. */
   name: string;
@@ -112,7 +109,6 @@ const DEFS: Def[] = [
   { id: "sandwich", labels: ["sandwich"], plural: "sandwiches", ja: "サンドイッチ", kind: "food", tags: ["meal"], colors: ["white", "green"], size: "small", soft: yes, can: {}, uses: ["eat"], eatStyle: "bite" },
   { id: "lollipop", labels: ["lollipop"], ja: "ぺろぺろキャンディ", kind: "food", tags: ["sweets"], colors: ["red", "pink"], size: "small", round: yes, sweet: yes, parts: ["handle"], can: {}, uses: ["eat"], eatStyle: "lick" },
   // ---- Drink ---------------------------------------------------------------
-  // Children draw a cup or a mug for "a drink"; the model confuses the two, so both make juice.
   { id: "juice", labels: ["cup", "mug"], name: "juice", plural: "juice", article: "some", phrase: "a cup of juice", ja: "ジュース", kind: "drink", tags: [], colors: ["orange"], size: "small", sweet: yes, cold: yes, can: {}, uses: ["drink"], eatStyle: "sip" },
   // ---- Animals -------------------------------------------------------------
   { id: "lion", labels: ["lion"], ja: "ライオン", kind: "animal", tags: ["zoo"], colors: ["yellow", "brown"], size: "big", legs: 4, parts: ["mane", "tail", "whiskers", "fur"], can: moves(yes, yes, yes, some, no, some), uses: ["pet"], eats: ["meat"], lives: "Africa" },
@@ -194,8 +190,6 @@ export const OBJECTS: readonly ObjectDef[] = DEFS.map((d) => {
 });
 
 const BY_ID = new Map(OBJECTS.map((o) => [o.id, o]));
-const BY_LABEL = new Map<string, ObjectDef>();
-for (const o of OBJECTS) for (const l of o.labels) BY_LABEL.set(l, o);
 
 export function obj(id: string): ObjectDef {
   const o = BY_ID.get(id);
@@ -205,11 +199,6 @@ export function obj(id: string): ObjectDef {
 
 export function maybeObj(id: string): ObjectDef | undefined {
   return BY_ID.get(id);
-}
-
-/** The library object a sketch-model label makes (undefined: recognisable, not makeable yet). */
-export function objectForLabel(label: string): ObjectDef | undefined {
-  return BY_LABEL.get(label);
 }
 
 /** "an apple", "some grapes", "a cup of juice". */
@@ -225,12 +214,6 @@ export function shortName(o: ObjectDef): string {
 
 export function plural(o: ObjectDef): string {
   return o.plural;
-}
-
-/** Spoken name for a recognised label that is not in the library ("a pencil"). */
-export function labelName(label: string): string {
-  const name = label.replace(/-/g, " ");
-  return `${/^[aeiou]/.test(name) ? "an" : "a"} ${name}`;
 }
 
 export function canDo(o: ObjectDef, a: Ability): Can {

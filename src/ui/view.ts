@@ -18,20 +18,13 @@ const MIC_TEXT: Record<MicState, [string, string]> = {
   unavailable: ["No microphone - type below", "マイクなしモード"]
 };
 
-export interface ChooserOption {
-  label: string;
-  en: string;
-  ja: string;
-}
 
 export class View {
   readonly hud = $("hud");
   readonly encounter = $("encounter");
   readonly history = $<HTMLOListElement>("history");
   readonly micBtn = $<HTMLButtonElement>("micBtn");
-  readonly makeBtn = $<HTMLButtonElement>("makeBtn");
   readonly actionBtn = $<HTMLButtonElement>("actionBtn");
-  readonly padHost = $("padHost");
   readonly typeRow = $<HTMLFormElement>("typeRow");
   readonly typeInput = $<HTMLInputElement>("typeInput");
   readonly hints = $("hints");
@@ -74,14 +67,13 @@ export class View {
     $("talkName").textContent = name;
     this.encounter.classList.remove("hidden", "retracted");
     this.hideHints();
-    this.hideChooser();
   }
 
   closeEncounter(): void {
     this.encounter.classList.add("hidden");
     this.hideHints();
-    this.hideChooser();
   }
+
 
   retract(on: boolean): void {
     this.encounter.classList.toggle("retracted", on);
@@ -109,19 +101,6 @@ export class View {
       via.className = "via";
       via.textContent = it.via === "typed" ? "⌨️" : it.via === "hint" ? "💡" : "🎤";
       li.append(via, document.createTextNode(it.text));
-    } else if (it.who === "drawing") {
-      if (it.thumb) {
-        const img = document.createElement("img");
-        img.src = it.thumb;
-        img.alt = it.text;
-        li.appendChild(img);
-      }
-      const what = document.createElement("div");
-      what.className = "what";
-      what.innerHTML = `<span>You drew:</span><b></b>`;
-      what.querySelector("b")!.textContent = it.text;
-      li.appendChild(what);
-      if (it.accepted) li.classList.add("ok");
     } else {
       li.textContent = it.text;
     }
@@ -129,32 +108,12 @@ export class View {
     if (scroll) this.scrollHistory();
   }
 
-  system(en: string, ja: string): void {
-    const li = document.createElement("li");
-    li.className = "msg system";
-    li.innerHTML = `<span class="en"></span><span class="ja"></span>`;
-    li.querySelector(".en")!.textContent = en;
-    li.querySelector(".ja")!.textContent = ja;
-    this.history.appendChild(li);
-    this.scrollHistory();
-  }
-
   private scrollHistory(): void {
     this.history.scrollTop = this.history.scrollHeight;
   }
 
-  setLock(locked: boolean, animate = false): void {
-    const lock = $("padLock");
-    if (!locked && animate && !lock.classList.contains("hidden")) {
-      lock.classList.add("opening");
-      setTimeout(() => {
-        lock.classList.add("hidden");
-        lock.classList.remove("opening");
-      }, 600);
-    } else {
-      lock.classList.toggle("hidden", !locked);
-      lock.classList.remove("opening");
-    }
+  lockConversation(locked: boolean): void {
+    this.encounter.inert = locked;
   }
 
   setMic(state: MicState): void {
@@ -202,7 +161,7 @@ export class View {
     const list = $("hintList");
     list.innerHTML = "";
     if (!topics.length) {
-      list.innerHTML = `<div class="hint"><span class="topic">Try drawing! / 描いてみよう！</span></div>`;
+      list.innerHTML = `<div class="hint"><span class="topic">あいさつや、好きなものを聞いてみよう！</span></div>`;
     }
     for (const t of topics) {
       const lv = levels.get(t.id) ?? 1;
@@ -223,7 +182,7 @@ export class View {
         if ((e.target as HTMLElement).classList.contains("say")) return;
         if (lv < 4) onMore(t);
       });
-      if (lv >= 4) {
+      if (lv >= 4 && t.askable !== false) {
         const say = document.createElement("span");
         say.className = "say";
         say.setAttribute("role", "button");
@@ -244,62 +203,6 @@ export class View {
     return !this.hints.classList.contains("hidden");
   }
 
-  showChooser(options: ChooserOption[], onPick: (label: string) => void, onNone: () => void): void {
-    const box = $("chooserOptions");
-    box.innerHTML = "";
-    for (const o of options) {
-      const b = document.createElement("button");
-      b.dataset.label = o.label;
-      b.innerHTML = `<span></span><small></small>`;
-      b.querySelector("span")!.textContent = o.en;
-      b.querySelector("small")!.textContent = o.ja;
-      b.addEventListener("click", () => {
-        this.hideChooser();
-        onPick(o.label);
-      });
-      box.appendChild(b);
-    }
-    $("chooserNone").onclick = () => {
-      this.hideChooser();
-      onNone();
-    };
-    $("chooser").classList.remove("hidden");
-  }
-
-  hideChooser(): void {
-    $("chooser").classList.add("hidden");
-  }
-
-  shakePad(): void {
-    this.padHost.classList.remove("shake");
-    void this.padHost.offsetWidth;
-    this.padHost.classList.add("shake");
-  }
-
-  /** The drawing flies from the canvas into the scene. */
-  async flyer(thumb: string, tag: string, from: DOMRect, to: { x: number; y: number }): Promise<void> {
-    const f = $("flyer");
-    f.innerHTML = `<img alt="" /><div class="tag"></div>`;
-    (f.querySelector("img") as HTMLImageElement).src = thumb;
-    f.querySelector(".tag")!.textContent = tag;
-    f.style.transition = "none";
-    f.style.left = `${from.left}px`;
-    f.style.top = `${from.top}px`;
-    f.style.width = `${from.width}px`;
-    f.style.height = `${from.height}px`;
-    f.style.transform = "none";
-    f.style.opacity = "1";
-    f.classList.remove("hidden");
-    await new Promise((r) => setTimeout(r, 450));
-    void f.offsetWidth;
-    f.style.transition = "";
-    const dx = to.x - (from.left + from.width / 2);
-    const dy = to.y - (from.top + from.height / 2);
-    f.style.transform = `translate(${dx}px, ${dy}px) scale(0.12) rotate(12deg)`;
-    f.style.opacity = "0.2";
-    await new Promise((r) => setTimeout(r, 900));
-    f.classList.add("hidden");
-  }
 
   scoreCard(p: Points): Promise<void> {
     const total = p.solution + p.communication + p.discovery + p.efficiency;
@@ -370,9 +273,15 @@ export class View {
     b.onclick = onClick ?? null;
   }
 
-  bubbleIds(): string[] {
-    return [...this.bubbles.keys()];
+  talkBubble(text: string | null, x: number, y: number, onClick: () => void): void {
+    const region = this.freeRegion();
+    const width = Math.min(300, region.right - region.left);
+    const centered = Math.max(region.left + width / 2, Math.min(region.right - width / 2, x));
+    this.bubble("talk", text, centered, y, false, onClick);
+    const bubble = this.bubbles.get("talk");
+    if (bubble) bubble.style.maxWidth = `${width}px`;
   }
+
 
   mark(id: string, text: string | null, x = 0, y = 0, kind: "need" | "done" = "need"): void {
     let m = this.marks.get(id);
@@ -396,30 +305,22 @@ export class View {
     $("fade").classList.toggle("on", on);
   }
 
-  /** Free screen area between the panels (CSS px), for framing the resident. */
+  /** Free screen area to the left of the conversation panels, in CSS pixels. */
   freeRegion(): { left: number; right: number; top: number; bottom: number } {
-    const d = $("drawPanel").getBoundingClientRect();
-    const t = $("talkPanel").getBoundingClientRect();
-    const hudBottom = 56;
-    return { left: d.right + 12, right: t.left - 12, top: hudBottom, bottom: window.innerHeight - 10 };
+    const panel = $("talkPanel").getBoundingClientRect();
+    return { left: 16, right: Math.max(100, panel.left - 16), top: Math.max(56, this.hud.getBoundingClientRect().bottom + 8), bottom: window.innerHeight - 16 };
   }
 
-  journal(entries: { name: string; status: string; lines: string[]; thumbs: string[] }[]): void {
+  journal(entries: { name: string; status: string; lines: string[] }[]): void {
     const body = $("journalBody");
     body.innerHTML = "";
     if (!entries.length) body.textContent = "Talk to people in the town! / 町の人に話しかけよう！";
     for (const e of entries) {
       const div = document.createElement("div");
       div.className = "journal-entry";
-      div.innerHTML = `<h3></h3><div class="lines"></div><div class="thumbs"></div>`;
+      div.innerHTML = `<h3></h3><div class="lines"></div>`;
       div.querySelector("h3")!.textContent = `${e.name} - ${e.status}`;
       div.querySelector(".lines")!.textContent = e.lines.join("  •  ");
-      for (const t of e.thumbs) {
-        const img = document.createElement("img");
-        img.src = t;
-        img.alt = "drawing";
-        div.querySelector(".thumbs")!.appendChild(img);
-      }
       body.appendChild(div);
     }
     $("journal").classList.remove("hidden");

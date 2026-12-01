@@ -4,15 +4,17 @@
  */
 export const SCORING = {
   weights: { solution: 40, communication: 30, discovery: 20, efficiency: 10 },
-  /** Communication points per new, useful question, by how it was said. */
+  /** Communication points per new question or proposal, by how it was said. */
   perQuestion: { full: 6, partial: 4, fragment: 2 },
+  /** How many communication points proposals can earn in one challenge. */
+  guessCommCap: 6,
   /** A question read from a fully revealed hint earns this share. */
   hintFactor: 0.5,
   /** Polite small talk (hello, thank you): once each. */
   social: 1,
   /** Discovery points per new fact learned by asking. */
   perFact: 5,
-  /** Efficiency lost per drawing the resident turned down (recognition failures cost nothing). */
+  /** Efficiency lost per incorrect proposal of a library object or activity. */
   wrongPenalty: 3,
   /** Communication cap when just chatting (no task). */
   chatCap: 10
@@ -24,8 +26,6 @@ export const NON_DISCOVERY_FACTS = new Set(["name", "feeling", "go"]);
 export const WORLD = {
   /** Talk range (m). */
   talkRange: 2.6,
-  /** Unwanted creations kept in the world before the oldest fades away. */
-  maxLeftovers: 6,
   /** Created animals kept around the pond. */
   maxPondAnimals: 8,
   playerSpeed: 4.2,

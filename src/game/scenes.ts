@@ -7,7 +7,6 @@
 import * as THREE from "three";
 import { LAYOUT } from "../data/layout.ts";
 import { obj, type Ability, type Can, type ObjectDef } from "../data/objects.ts";
-import { npcDislikes, npcLikes } from "../conversation/engine.ts";
 import { sfx } from "../audio/sfx.ts";
 import { WORLD } from "./config.ts";
 import type { Effects } from "../world/effects.ts";
@@ -16,6 +15,10 @@ import type { P } from "../world/nav.ts";
 import type { Area } from "../data/npcs.ts";
 
 export type Entity = Prop | Creature;
+
+const MATERIALIZE_DELAY = 0.35;
+const MATERIALIZE_GROWTH = 0.45;
+export const MATERIALIZE_SECONDS = MATERIALIZE_DELAY + MATERIALIZE_GROWTH;
 
 interface Attachment {
   prop: Prop;
@@ -88,9 +91,7 @@ export class Scenes {
     let i = 0;
     let waiting = 0;
     let started = false;
-    let snacking = false;
     r.routine = (dt) => {
-      if (snacking) return;
       if (waiting > 0) {
         waiting -= dt;
         if (waiting <= 0) r.setPose("stand", "rest");
@@ -108,49 +109,24 @@ export class Scenes {
         i = (i + 1) % route.length;
       }
       started = true;
-      // A tasty leftover nearby? Go and eat it.
-      const snack = this.findSnack(r);
-      if (snack) {
-        snacking = true;
-        void this.eatLeftover(r, snack).finally(() => {
-          snacking = false;
-        });
-        return;
-      }
       r.running = r.id === "ben";
       r.speed = r.id === "ben" ? 1.6 : WORLD.npcWalkSpeed;
       void this.world.walkTo(r, route[i], r.id === "ben");
     };
   }
 
-  private findSnack(r: Resident): Prop | null {
-    for (const p of this.world.props) {
-      if (!p.leftover || p.holder || p.area !== r.area || (p.def.kind !== "food" && p.def.kind !== "drink")) continue;
-      if (!npcLikes(r.def, p.def.id) || npcDislikes(r.def, p.def.id)) continue;
-      if (Math.hypot(p.x - r.x, p.z - r.z) < 9) return p;
-    }
-    return null;
-  }
-
-  private async eatLeftover(r: Resident, p: Prop): Promise<void> {
-    p.leftover = false;
-    await this.world.walkTo(r, { x: p.x + 0.5, z: p.z + 0.5 });
-    r.heading = angleTo(r.pos, p.pos);
-    this.onSay(r, `Oh! ${p.def.name === p.def.plural ? cap(p.def.name) : `${cap(p.def.article)} ${p.def.name}`}! Yum!`);
-    await this.eat(r, p);
-  }
 
   // -------------------------------------------------------------------------
   // Creation.
   // -------------------------------------------------------------------------
 
-  /** Make a drawn thing appear with a little magic. */
+  /** Make the accepted object appear with a little magic. */
   async materialize(def: ObjectDef, at: P & { y?: number }, area: Area, face = 0): Promise<Entity> {
     const pos = V(at.x, (at.y ?? 0) + 0.4, at.z);
     this.fx.burst("sparkle", pos, 26, 0.9);
     this.fx.burst("star", pos, 6, 0.6);
     sfx.magic();
-    await this.clock.wait(0.35);
+    await this.clock.wait(MATERIALIZE_DELAY);
     let e: Entity;
     if (def.kind === "animal") {
       const c = this.world.spawnCreature(def, at, area);
@@ -167,7 +143,7 @@ export class Scenes {
     const t0 = this.clock.t;
     sfx.pop();
     await this.clock.until(() => {
-      const k = Math.min(1, (this.clock.t - t0) / 0.45);
+      const k = Math.min(1, (this.clock.t - t0) / MATERIALIZE_GROWTH);
       const s = k < 0.7 ? (k / 0.7) * 1.15 : 1.15 - ((k - 0.7) / 0.3) * 0.15;
       obj3.scale.setScalar(Math.max(0.01, s) * target);
       return k >= 1;
@@ -186,11 +162,7 @@ export class Scenes {
     else this.world.removeCreature(e);
   }
 
-  /** Keep the world tidy: unwanted creations beyond the cap fade away, oldest first. */
-  pruneLeftovers(): void {
-    const left: Entity[] = [...this.world.props.filter((p) => p.leftover && !p.holder && !p.rider), ...this.world.creatures.filter((c) => !c.owner)];
-    left.sort((a, b) => born(a) - born(b));
-    while (left.length > WORLD.maxLeftovers) this.vanish(left.shift()!);
+  prunePondAnimals(): void {
     const pond = this.world.creatures.filter((c) => c.owner === "pond");
     while (pond.length > WORLD.maxPondAnimals) {
       const c = pond.shift()!;
@@ -219,10 +191,6 @@ export class Scenes {
     if (uses.includes("shoot")) return this.dribble(r, e);
     if (uses.includes("throw")) return this.tossCatch(r, e);
     if (uses.includes("hit")) return this.holdScene(r, e, "swing", 3, "star");
-    if (uses.includes("drive") || uses.includes("sail")) {
-      e.leftover = true;
-      return;
-    }
   }
 
   async eat(r: Resident, p: Prop): Promise<void> {
@@ -368,7 +336,6 @@ export class Scenes {
       await this.clock.wait(1.3);
       r.setPose("stand", "rest", "happy");
     }
-    ball.leftover = true;
     r.busy = false;
   }
 
@@ -404,7 +371,6 @@ export class Scenes {
     }
     ball.physics = true;
     ball.vel.set(0, 0, 0);
-    ball.leftover = true;
     r.setPose("stand", "cheer", "excited");
     await this.clock.wait(1.5);
     r.setPose("stand", "rest", "happy");
@@ -423,7 +389,6 @@ export class Scenes {
       await this.arc(ball, hand.clone().add(V(0, 0.01, 0)), 0.9, 1.8);
       this.world.hold(r, ball);
     }
-    ball.leftover = true;
     r.busy = false;
   }
 
@@ -461,7 +426,6 @@ export class Scenes {
   attach(p: Prop, owner: Resident, anchor: Attachment["anchor"], offset: THREE.Vector3, rot: THREE.Euler): void {
     this.detach(p);
     this.attachments.push({ prop: p, owner, anchor, offset, rot });
-    p.leftover = false;
   }
 
   detach(p: Prop): void {
@@ -583,7 +547,6 @@ export class Scenes {
 
   startSoccer(ball: Prop, players: Resident[]): void {
     ball.physics = true;
-    ball.leftover = false;
     this.soccer = { ball, players, cooldown: new Map(), celebrate: 0 };
     for (const p of players) {
       p.routine = null;
@@ -911,17 +874,6 @@ export class Scenes {
     }
   }
 
-  isAttached(p: Prop): boolean {
-    return this.attachments.some((a) => a.prop === p);
-  }
-}
-
-function born(e: Entity): number {
-  return e.born;
-}
-
-function cap(s: string): string {
-  return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
 export function defOf(id: string): ObjectDef {

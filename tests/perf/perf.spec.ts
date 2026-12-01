@@ -1,23 +1,28 @@
 /**
- * Tier 3: frame cost with the whole town busy (all residents, extra animals
- * and leftovers). Reports the renderer: an FPS figure from a development
+ * Tier 3: frame cost with the whole town busy (soccer, the stage and pond
+ * animals). Reports the renderer: an FPS figure from a development
  * machine is a desktop benchmark, never a Chromebook estimate. Draw-call and
  * triangle budgets are the renderer-independent Chromebook guard.
  */
 import { expect, test } from "@playwright/test";
-import { draw, make, open, settle, state, talkTo, waitIdle } from "../e2e/helpers.ts";
+import { open, solve, state } from "../e2e/helpers.ts";
 
 test("busy town stays within budgets", async ({ page }, info) => {
   await open(page);
-  // Fill the world: animals and leftovers near the park.
-  await talkTo(page, "rio");
-  for (const label of ["horse", "elephant", "penguin", "dog", "pizza", "bicycle"]) {
-    await draw(page, label);
-    await make(page, label);
-    await waitIdle(page);
-    await settle(page);
+  try {
+    await solve(page, "kenta", [], "Do you want to ride a bicycle?");
+    await solve(page, "mei", [], "Do you want to play soccer?");
+    await solve(page, "yui", [], "Do you want to play the guitar?");
+    await solve(page, "sora", [], "Is it a frog?");
+    await solve(page, "ume", [], "Is it a penguin?");
+    await expect.poll(async () => {
+      const s = await state(page);
+      return s.mode === "explore" && s.soccer && s.props.some((p) => p.id === "guitar") &&
+        s.creatures.filter((c) => c.owner === "pond").length === 2;
+    }).toBe(true);
+  } catch (error) {
+    throw new Error("HARNESS_PRECONDITION_FAILED: soccer, stage music and two pond animals are present", { cause: error });
   }
-  await page.click("#leaveBtn");
   const samples: { fps: number; calls: number; tris: number }[] = [];
   for (const [x, z] of [[30, -5], [40, -25], [-30, -20], [-34, 6]]) {
     await page.evaluate(([px, pz]) => window.__dmw.teleport(px, pz), [x, z]);

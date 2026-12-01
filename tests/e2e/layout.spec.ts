@@ -1,42 +1,60 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { open, state, talkTo } from "./helpers.ts";
 
-type Box = { left: number; right: number; top: number; bottom: number; width: number; height: number };
+type Bounds = { left: number; right: number; top: number; bottom: number };
 
-/** At Chromebook size, the resident must stay fully visible between the panels. */
+function overlaps(a: Bounds, b: Bounds): boolean {
+  return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+}
+
+async function assertFraming(page: Page, id: string, maxOcclusion: number): Promise<void> {
+  await talkTo(page, id);
+  await expect.poll(async () => (await state(page)).cameraSettled, {
+    message: "HARNESS_PRECONDITION_FAILED: camera did not finish framing"
+  }).toBe(true);
+  await expect(page.locator('.bubble[data-id="talk"]')).toBeVisible();
+  const { box, rects, occlusion } = await page.evaluate((resident) => ({
+    box: window.__dmw.npcBox(resident)!,
+    rects: window.__dmw.rects(),
+    occlusion: window.__dmw.npcOcclusion(resident)
+  }), id);
+  const { free, talk, history, speak, bubble, mic } = rects;
+  expect(box.left).toBeGreaterThanOrEqual(free.left - 4);
+  expect(box.right).toBeLessThanOrEqual(free.right + 4);
+  expect((box.left + box.right) / 2, "resident centered in the free area").toBeLessThanOrEqual(683);
+  expect(box.top, "head visible").toBeGreaterThanOrEqual(free.top - 4);
+  expect(box.bottom, "feet visible").toBeLessThanOrEqual(free.bottom + 4);
+  expect(occlusion).toBeLessThanOrEqual(maxOcclusion);
+  expect(bubble!.bottom, "bubble above the resident").toBeLessThanOrEqual(box.top + 10);
+  expect(bubble!.top, "bubble inside the viewport").toBeGreaterThanOrEqual(0);
+  expect(overlaps(bubble!, talk!)).toBe(false);
+  expect(history!.bottom).toBeLessThanOrEqual(speak!.top + 1);
+  expect(history!.width).toBeGreaterThanOrEqual(300);
+  expect(mic!.width).toBeGreaterThanOrEqual(56);
+  const messageFontSize = await page.locator("#history .msg.npc").first().evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
+  expect(messageFontSize).toBeGreaterThanOrEqual(16);
+
+  await page.click("#hintBtn");
+  await expect(page.locator("#hints")).toBeVisible();
+  const withHints = await page.evaluate((resident) => ({
+    hints: window.__dmw.rects().hints!,
+    box: window.__dmw.npcBox(resident)!
+  }), id);
+  expect(overlaps(withHints.hints, withHints.box), "hint panel clear of the resident").toBe(false);
+}
+
 test.describe("Chromebook layout (1366x768)", () => {
   for (const id of ["kenta", "yui", "rio", "mei", "ume", "ben"]) {
-    test(`${id} is framed head-to-feet in the free area`, async ({ page }) => {
+    test(`${id} is framed head-to-feet beside the conversation panels`, async ({ page }) => {
       await open(page);
-      await talkTo(page, id);
-      await page.waitForTimeout(2200); // timed-mechanic: the damped camera finishes framing
-      const rects = (await page.evaluate(() => window.__dmw.rects())) as Record<"draw" | "talk" | "pad" | "mic", Box>;
-      const box = (await page.evaluate((i) => window.__dmw.npcBox(i), id))!;
-      expect(box.left, "not under the drawing panel").toBeGreaterThanOrEqual(rects.draw.right - 4);
-      expect(box.right, "not under the conversation panel").toBeLessThanOrEqual(rects.talk.left + 4);
-      expect(box.top, "head visible").toBeGreaterThanOrEqual(40);
-      expect(box.bottom, "feet visible").toBeLessThanOrEqual(768);
-      // Nothing in the scenery stands between the camera and the resident.
-      expect(await page.evaluate((i) => window.__dmw.npcOcclusion(i), id), "not hidden by scenery").toBeLessThanOrEqual(0.2);
-      // Panels never overlap each other.
-      expect(rects.draw.right).toBeLessThan(rects.talk.left);
-      expect(rects.pad.width).toBeGreaterThanOrEqual(260);
-      expect(rects.mic.width).toBeGreaterThanOrEqual(56);
+      await assertFraming(page, id, 0.2);
     });
   }
 
   test("Hana at the table is framed inside the house", async ({ page }) => {
     await open(page);
-    await page.evaluate(() => window.__dmw.teleport(300, 3, "house"));
-    await talkTo(page, "hana");
-    await page.waitForTimeout(2200); // timed-mechanic: camera framing
-    const rects = (await page.evaluate(() => window.__dmw.rects())) as Record<"draw" | "talk" | "pad" | "mic", Box>;
-    const box = (await page.evaluate(() => window.__dmw.npcBox("hana")))!;
-    expect(box.left).toBeGreaterThanOrEqual(rects.draw.right - 4);
-    expect(box.right).toBeLessThanOrEqual(rects.talk.left + 4);
-    expect(box.top).toBeGreaterThanOrEqual(40);
+    // The table can hide seated legs while the head and body stay clear.
+    await assertFraming(page, "hana", 0.5);
     expect((await state(page)).area).toBe("house");
-    // Sitting behind the table: legs may be hidden, head and body must not be.
-    expect(await page.evaluate(() => window.__dmw.npcOcclusion("hana"))).toBeLessThanOrEqual(0.5);
   });
 });

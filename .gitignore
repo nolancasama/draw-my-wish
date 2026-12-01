@@ -5,3 +5,4 @@ playwright-report
 .claude/checkpoint
 *.log
 .tmp
+.ai

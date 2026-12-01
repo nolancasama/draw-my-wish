@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { lastNpcLines, open, state, talkTo } from "./helpers.ts";
+import { ask, finishSuccess, lastNpcLines, open, state, talkTo } from "./helpers.ts";
 
 test.describe("speaking", () => {
   test("microphone states: ready, getting ready, listening (only once audio starts), processing, answer", async ({ page }) => {
@@ -58,5 +58,9 @@ test.describe("speaking", () => {
     await page.press("#typeInput", "Enter");
     await expect.poll(() => lastNpcLines(page, 1)).toContain("Yes, it is");
     expect((await state(page)).score).toBeGreaterThan(0);
+    await page.evaluate(() => window.__dmw.setTimeScale(2));
+    await ask(page, "Is it a penguin?");
+    await finishSuccess(page);
+    expect((await state(page)).records.ume.accepted).toBe("penguin");
   });
 });

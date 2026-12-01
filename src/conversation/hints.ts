@@ -1,13 +1,15 @@
 /**
- * Optional hints: what to ASK, never what to draw. Each topic unfolds in four
+ * Optional hints about what to ask. Each topic unfolds in four
  * steps - a Japanese topic, the key English words, a sentence with gaps, the
  * full question - and topics whose answers the student already knows are left
  * out. Example words are chosen so they never name the answer.
  */
-import { OBJECTS, aName, type ObjectDef } from "../data/objects.ts";
+import type { ObjectDef } from "../data/objects.ts";
 import type { NpcDef } from "../data/npcs.ts";
-import { check, generic, subjectOf } from "./engine.ts";
+import { evaluateAnswer, generic } from "./engine.ts";
 import { ctxFor, type EncounterRecord } from "./encounter.ts";
+import { scan } from "./lexicon.ts";
+import { normalize, parse } from "./nlu.ts";
 
 export interface HintTopic {
   id: string;
@@ -15,6 +17,8 @@ export interface HintTopic {
   words: string[];
   partial: string;
   full: string;
+  /** A sentence scaffold is for reading, while a complete question can be tapped. */
+  askable?: boolean;
   /** Facts this question would reveal (topic hidden once any is known). */
   facts: string[];
 }
@@ -22,6 +26,12 @@ export interface HintTopic {
 function topic(id: string, ja: string, words: string[], partial: string, full: string, facts: string[]): HintTopic {
   return { id, ja, words, partial, full, facts };
 }
+
+const ANSWER_PROMPT: HintTopic = {
+  ...topic("answer_prompt", "答えを英語で聞いてみよう！", ["is it", "do you want", "do you want to"],
+    "Is it a ___? / Do you want ___? / Do you want to ___?", "Is it a ...? / Do you want ...? / Do you want to ...?", []),
+  askable: false
+};
 
 /** A liked or disliked thing of the right kind that is NOT the answer. */
 function exampleThing(npc: NpcDef, avoid: (id: string) => boolean, kind: "food" | "animal"): string | null {
@@ -36,7 +46,7 @@ export function hintTopics(rec: EncounterRecord, npc: NpcDef, creature?: ObjectD
   const out: HintTopic[] = [];
   const add = (t: HintTopic) => {
     if (t.facts.length && t.facts.some((f) => known.has(f))) return;
-    if (rec.asked.some((k) => k.startsWith(t.id + "|"))) return;
+    if (rec.asked.includes(parse(t.full).key)) return;
     out.push(t);
   };
 
@@ -56,22 +66,7 @@ export function hintTopics(rec: EncounterRecord, npc: NpcDef, creature?: ObjectD
     return out.slice(0, 3);
   }
 
-  const s = subjectOf(ctx);
-  const isAnswer = (id: string) => {
-    const o = OBJECTS.find((x) => x.id === id);
-    if (!o) return false;
-    if (s.kind === "one") return s.o.id === id;
-    if (s.kind === "set") return check(o, ch.accept!, npc).ok;
-    return false;
-  };
-
-  if (ch.requiresExchange && !rec.unlocked) {
-    if (ch.verb === "eat") add(topic("want_what", "何が食べたいか聞いてみよう", ["what", "want", "eat"], "What do you want to ___?", "What do you want to eat?", ["want"]));
-    else if (ch.verb === "guess") add(topic("can_it_yn", "その動物ができることを聞いてみよう", ["can", "fly"], "Can it ___?", "Can it fly?", ["can:fly"]));
-    else add(topic("want_what", "何がしたいか聞いてみよう", ["what", "want", "do"], "What do you want to ___?", "What do you want to do?", ["want"]));
-    add(topic("how_are_you", "様子を聞いてみよう", ["how", "you"], "How are ___?", "How are you?", []));
-    return out.slice(0, 3);
-  }
+  const isAnswer = (id: string) => evaluateAnswer(ctx, { kind: "object", id }).accept;
 
   switch (ch.type) {
     case "investigation":
@@ -93,29 +88,28 @@ export function hintTopics(rec: EncounterRecord, npc: NpcDef, creature?: ObjectD
         add(topic("can_you_yn_drive", "できることを聞いてみよう", ["can", "drive", "car"], "Can you ___ a car?", "Can you drive a car?", ["can:drive:car"]));
         add(topic("like_what", "好きな動物を聞いてみよう", ["animal", "like"], "What ___ do you like?", "What animal do you like?", ["likes:animal"]));
       } else {
-        add(topic("can_you_yn", "できることを聞いてみよう", ["can", "play", "piano"], "Can you ___ the piano?", "Can you play the piano?", []));
-        add(topic("like_what", "好きなものを聞いてみよう", ["like"], "What do you ___?", "What do you like?", []));
-        add(topic("have_you_yn", "持っているものを聞いてみよう", ["have", "guitar"], "Do you ___ a guitar?", "Do you have a guitar?", []));
+        add(topic("want_what", "何がしたいか聞いてみよう", ["what", "want", "do"], "What do you want to ___?", "What do you want to do?", ["want"]));
+        add(topic("has_yn", "何がついているか聞いてみよう", ["have", "strings"], "Does it ___ strings?", "Does it have strings?", ["has:strings"]));
+        add(topic("can_you_yn", "できることを聞いてみよう", ["can", "play", "piano"], "Can you ___ the piano?", "Can you play the piano?", ["can:play:piano"]));
       }
       break;
     }
     case "open": {
       add(topic("dislike_what", "きらいな食べ物を聞いてみよう", ["don't", "like"], "What food don't you ___?", "What food don't you like?", ["dislikes"]));
       add(topic("like_what", "好きな食べ物を聞いてみよう", ["food", "like"], "What food do you ___?", "What food do you like?", ["likes:food"]));
-      const ex = exampleThing(npc, () => false, "food");
+      const ex = exampleThing(npc, isAnswer, "food");
       if (ex) add(topic("like_yn", "好きか聞いてみよう", ["like", generic(ex)], `Do you ___ ${generic(ex)}?`, `Do you like ${generic(ex)}?`, [`likes:${ex}`]));
       break;
     }
     case "descriptive": {
       add(topic("like_what", "好きな果物を聞いてみよう", ["fruit", "like"], "What ___ do you like?", "What fruit do you like?", ["likes:fruit"]));
       add(topic("like_what_sweets", "好きなおやつを聞いてみよう", ["sweets", "like"], "What ___ do you like?", "What sweets do you like?", ["likes:sweets"]));
-      add(topic("want_yn", "欲しいか確かめよう", ["want", "cake"], "Do you ___ cake?", "Do you want cake?", []));
+      add(topic("is_it_yn", "冷たいものか聞いてみよう", ["is it", "cold"], "Is it ___?", "Is it cold?", ["cold"]));
       break;
     }
     case "riddle": {
       add(topic("repeat", "もう一度言ってもらおう", ["one more time"], "One more ___, please.", "One more time, please.", []));
-      const wrongExample: ObjectDef | undefined = OBJECTS.find((o) => o.kind === "animal" && !isAnswer(o.id) && ["duck", "fish", "bird"].includes(o.id));
-      if (wrongExample) add(topic("guess", "答えを確かめよう", ["is it", wrongExample.name], "Is it ___?", `Is it ${aName(wrongExample)}?`, ["identity"]));
+      add(topic("is_it_yn", "大きさを聞いてみよう", ["is it", "big"], "Is it ___?", "Is it big?", ["size"]));
       add(topic("can_it_yn", "その動物ができることを聞いてみよう", ["can", "jump"], "Can it ___?", "Can it jump?", ["can:jump"]));
       break;
     }
@@ -130,17 +124,13 @@ export function hintTopics(rec: EncounterRecord, npc: NpcDef, creature?: ObjectD
       break;
     }
   }
+  if (known.size >= 3 || out.length === 0) out.unshift(ANSWER_PROMPT);
   return out.slice(0, 3);
 }
 
-/** Does a hint's example sentence name an answer? (Must never happen, except where the resident already said it.) */
+/** Does a hint name any accepted library object? */
 export function hintNamesAnswer(t: HintTopic, rec: EncounterRecord, npc: NpcDef): boolean {
-  const ch = npc.challenge;
-  if (!ch || ch.type === "specific") return false;
-  const s = subjectOf(ctxFor(rec, npc));
-  const text = ` ${t.full.toLowerCase()} `;
-  const names = (o: ObjectDef) => [o.name, o.plural, generic(o)].some((w) => text.includes(` ${w.toLowerCase()}`));
-  if (s.kind === "one") return names(s.o);
-  if (s.kind === "set") return s.options.some(names);
-  return false;
+  const ctx = { ...ctxFor(rec, npc), done: false };
+  return [t.full, t.partial, ...t.words].some((line) => scan(normalize(line).text.split(" ")).some((f) =>
+    f.entities.some((e) => e.type === "object" && evaluateAnswer(ctx, { kind: "object", id: e.id }).accept)));
 }

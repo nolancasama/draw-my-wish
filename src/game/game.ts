@@ -1,19 +1,16 @@
 /**
- * The game: exploring, talking, drawing, and the scenes that follow.
+ * The game: exploring, talking, and the scenes that follow a successful answer.
  * Owns the flow; the truth comes from conversation/, the motion from
  * world/ and game/scenes.ts, the pixels from ui/view.ts.
  */
 import * as THREE from "three";
 import { LAYOUT, SATO_DOOR } from "../data/layout.ts";
 import { NPCS, PICNIC_PIECES, npc as npcDef, type NpcDef } from "../data/npcs.ts";
-import { aName, labelName, maybeObj, obj, objectForLabel, type ObjectDef } from "../data/objects.ts";
-import { begin, canvasOpen, draw, newRecord, noteHint, say, type EncounterRecord, type Via } from "../conversation/encounter.ts";
+import { aName, obj, type ObjectDef } from "../data/objects.ts";
+import { begin, newRecord, noteHint, say, type EncounterRecord, type Via } from "../conversation/encounter.ts";
 import { hintTopics, type HintTopic } from "../conversation/hints.ts";
 import { bestParse } from "../conversation/nlu.ts";
 import type { Emotion } from "../conversation/engine.ts";
-import { Recognizer } from "../recognition/recognizer.ts";
-import { identify } from "../recognition/policy.ts";
-import { talkThing } from "../conversation/lexicon.ts";
 import { SpeechInput } from "../speech/input.ts";
 import { requestMicPermission } from "../speech/recognition.ts";
 import { tts } from "../speech/tts.ts";
@@ -22,15 +19,15 @@ import { Engine } from "../world/engine.ts";
 import { Effects } from "../world/effects.ts";
 import { CameraRig } from "../world/camera.ts";
 import { buildInterior, buildTown } from "../world/town.ts";
-import { DrawPad } from "../ui/drawpad.ts";
 import { View } from "../ui/view.ts";
 import { WORLD } from "./config.ts";
 import { clearSave, loadSave, writeSave, type SaveData, type Settings } from "./save.ts";
-import { Scenes, type Entity } from "./scenes.ts";
+import { MATERIALIZE_SECONDS, Scenes, type Entity } from "./scenes.ts";
 import { Creature, Prop, Resident, World, angleTo } from "./world.ts";
 import type { P } from "../world/nav.ts";
 
-type Mode = "title" | "explore" | "talk" | "cinematic";
+type Mode = "title" | "explore" | "talk" | "success" | "cinematic";
+type SuccessPhase = "confirmation" | "materialize" | "scene" | "score";
 
 interface Talk {
   id: string;
@@ -57,9 +54,7 @@ export class Game {
   readonly scenes: Scenes;
   readonly rig: CameraRig;
   readonly view = new View();
-  readonly pad: DrawPad;
   readonly speech: SpeechInput;
-  recognizer: Recognizer | null = null;
   mode: Mode = "title";
   talk: Talk | null = null;
   records = new Map<string, EncounterRecord>();
@@ -74,11 +69,11 @@ export class Game {
   private ambientLines = new Map<string, { text: string; until: number; who: Resident | Creature }>();
   private action: Action | null = null;
   private pendingTalk: Resident | Creature | null = null;
-  private drawingBusy = false;
+  private phase: SuccessPhase | null = null;
+  private materializeStart = 0;
   private moveHintUntil = 0;
   timeScale = 1;
   private instantVoice: boolean;
-  private pets: Creature[] = [];
 
   constructor(readonly opts: GameOptions) {
     this.engine = new Engine(document.getElementById("scene") as HTMLCanvasElement);
@@ -89,7 +84,6 @@ export class Game {
     this.scenes = new Scenes(this.world, this.fx);
     this.scenes.onSay = (who, text) => this.ambientSay(who, text);
     this.rig = new CameraRig(this.engine.camera);
-    this.pad = new DrawPad(this.view.padHost);
     this.speech = new SpeechInput(opts.fakeMic);
     this.instantVoice = opts.test;
     this.speech.onState((s) => {
@@ -107,11 +101,11 @@ export class Game {
   // -------------------------------------------------------------------------
 
   async boot(): Promise<void> {
-    const base = (import.meta as unknown as { env?: { BASE_URL?: string } }).env?.BASE_URL ?? "./";
-    this.recognizer = await Recognizer.load(`${base}models/sketch-model.bin`);
     const save = loadSave();
-    if (save) this.restore(save);
-    else this.setupFresh();
+    if (save) {
+      this.restore(save);
+      writeSave(save);
+    } else this.setupFresh();
     this.wireUI();
     this.view.setScore(this.score);
     this.refreshPicnic();
@@ -154,31 +148,18 @@ export class Game {
   private restore(s: SaveData): void {
     for (const [id, r] of Object.entries(s.records)) this.records.set(id, r);
     this.score = s.score;
-    this.accepted = s.accepted ?? {};
+    this.accepted = s.accepted;
     this.partyDone = s.partyDone;
     this.settings = { ...this.settings, ...s.settings };
     this.applySettings();
     this.setupFresh();
     for (const [npcId, objectId] of Object.entries(this.accepted)) this.applyCompleted(npcId, objectId, null);
-    for (const l of s.leftovers ?? []) {
-      const def = maybeObj(l.id);
-      if (!def) continue;
-      if (def.kind === "animal") {
-        const c = this.world.spawnCreature(def, l, l.area);
-        if (def.needsWater) c.inWater = true;
-      } else {
-        const p = this.world.spawnProp(def, l, l.area);
-        p.leftover = true;
-        if (def.tags.includes("ball")) p.physics = true;
-      }
-    }
-    for (const a of s.pondAnimals ?? []) {
-      const def = maybeObj(a.id);
-      if (!def) continue;
-      const c = this.world.spawnCreature(def, a, "town");
+    for (const a of s.pondAnimals) {
+      const c = this.world.spawnCreature(obj(a.id), a, "town");
       c.owner = "pond";
       c.inWater = this.world.inPond(a);
     }
+    this.scenes.prunePondAnimals();
     if (this.partyDone) this.afterParty();
   }
 
@@ -192,11 +173,10 @@ export class Game {
   }
 
   save(): void {
-    const leftovers: SaveData["leftovers"] = [];
-    for (const p of this.world.props) if (p.leftover && !p.holder && !this.scenes.isAttached(p)) leftovers.push({ id: p.def.id, x: p.x, z: p.z, area: p.area });
-    for (const c of this.world.creatures) if (!c.owner) leftovers.push({ id: c.def.id, x: c.x, z: c.z, area: c.area });
+    // Save a completed answer together with its world changes and points.
+    if (this.phase && this.phase !== "score") return;
     const pondAnimals = this.world.creatures.filter((c) => c.owner === "pond").map((c) => ({ id: c.def.id, x: c.x, z: c.z }));
-    writeSave({ v: 1, records: Object.fromEntries(this.records), score: this.score, accepted: this.accepted, leftovers, pondAnimals, partyDone: this.partyDone, settings: this.settings });
+    writeSave({ v: 2, records: Object.fromEntries(this.records), score: this.score, accepted: this.accepted, pondAnimals, partyDone: this.partyDone, settings: this.settings });
   }
 
   // -------------------------------------------------------------------------
@@ -212,23 +192,13 @@ export class Game {
     });
     this.view.actionBtn.addEventListener("click", () => this.doAction());
     this.view.micBtn.addEventListener("click", () => {
+      if (this.mode !== "talk") return;
       sfx.unlock();
       if (this.view.hintsOpen) this.view.hideHints();
       this.speech.toggle();
     });
     $("hintBtn").addEventListener("click", () => this.toggleHints());
     $("hintsClose").addEventListener("click", () => this.view.hideHints());
-    this.view.makeBtn.addEventListener("click", () => void this.make());
-    $("undoBtn").addEventListener("click", () => this.pad.undo());
-    $("clearBtn").addEventListener("click", () => this.pad.clear());
-    $("eraseBtn").addEventListener("click", () => {
-      this.pad.erasing = !this.pad.erasing;
-      $("eraseBtn").classList.toggle("on", this.pad.erasing);
-      this.pad.canvas.classList.toggle("erasing", this.pad.erasing);
-    });
-    this.pad.onChange = () => {
-      this.view.makeBtn.disabled = this.pad.empty || this.pad.locked;
-    };
     $("leaveBtn").addEventListener("click", () => void this.endTalk());
     this.view.typeRow.addEventListener("submit", (e) => {
       e.preventDefault();
@@ -277,6 +247,7 @@ export class Game {
     });
     window.addEventListener("keyup", (e) => this.keys.delete(e.key.toLowerCase()));
     window.addEventListener("blur", () => this.keys.clear());
+    window.addEventListener("resize", () => this.frameTalk());
     this.engine.canvas.addEventListener("pointerdown", (e) => this.tap(e));
   }
 
@@ -286,6 +257,10 @@ export class Game {
     this.view.hud.classList.remove("hidden");
     this.mode = "explore";
     this.moveHintUntil = this.world.clock.t + 9;
+    if (this.picnicReady()) {
+      await this.party();
+      return;
+    }
     if (!this.opts.fakeMic && this.speech.available && !this.settings.typeOnly) {
       const perm = await requestMicPermission(8000);
       if (perm === "denied" || perm === "unavailable") {
@@ -311,13 +286,6 @@ export class Game {
     this.world.player.object.visible = this.mode === "explore" || this.mode === "title";
     this.world.player.shadow.visible = this.world.player.object.visible;
     this.updateOverlays();
-    if (Math.floor(this.world.clock.t) % 5 === 0 && Math.floor(this.world.clock.t - dt) % 5 !== 0) this.periodic();
-  }
-
-  /** Slow checks: tidy leftovers, the car, follow pets. */
-  private periodic(): void {
-    this.scenes.pruneLeftovers();
-    this.maybeDriveCar();
   }
 
   private updateExplore(dt: number): void {
@@ -368,7 +336,7 @@ export class Game {
       }
     }
     for (const c of this.world.creatures) {
-      if (c.area !== pl.area || c.rider || c.inWater) continue;
+      if (c.area !== pl.area || c.rider) continue;
       const d = Math.hypot(c.x - pl.x, c.z - pl.z) - c.animal.length * 0.3;
       if (d < bestD) {
         bestD = d;
@@ -456,12 +424,6 @@ export class Game {
       pl.heading = 0;
       this.rig.followOffset.set(0, 10.5, 12.5);
     }
-    for (const p of this.pets) {
-      p.area = area;
-      p.x = pl.x + 1;
-      p.z = pl.z + 0.6;
-      p.path = [];
-    }
     this.world.setArea(area);
     this.rig.follow(V(pl.x, 0, pl.z), true);
     await this.world.clock.wait(0.2);
@@ -534,21 +496,17 @@ export class Game {
     const lines = begin(t.rec, t.npc, t.creature?.def);
     this.view.openEncounter(t.npc.name);
     this.view.renderHistory(t.rec.history, (text) => this.replay(text));
-    const open = canvasOpen(t.rec, t.npc, t.creature?.def);
-    this.pad.clear();
-    this.pad.locked = !open;
-    this.view.setLock(!open);
-    this.view.makeBtn.disabled = true;
+    this.view.lockConversation(false);
     this.view.setMic(this.speech.state === "success" || this.speech.state === "nospeech" ? "ready" : this.speech.state);
     if (this.speech.state === "success" || this.speech.state === "nospeech") this.speech.abort();
-    requestAnimationFrame(() => this.frameTalk());
+    this.frameTalk();
     await this.speakLines(lines);
   }
 
-  /** Camera frames the resident inside the free area between the panels. */
-  frameTalk(wide = false): void {
+  /** Camera frames the resident in the part of the scene left of the conversation. */
+  frameTalk(): void {
     const t = this.talk;
-    if (!t) return;
+    if (!t || this.mode !== "talk") return;
     const region = this.view.freeRegion();
     const screen = { w: window.innerWidth, h: window.innerHeight };
     if (t.resident) {
@@ -556,16 +514,42 @@ export class Game {
       const seated = r.ch.base === "sit" || r.ch.base === "crouch";
       const height = r.ch.height * (seated ? 0.85 : 1);
       const baseY = r.id === "yui" ? LAYOUT.stage.h : 0;
-      this.rig.frame(V(r.x, baseY, r.z), r.heading, height, wide ? { left: 0, right: screen.w, top: 40, bottom: screen.h } : region, screen, { side: r.area === "house" ? 0.12 : 0.3, minDistance: r.area === "house" ? 2.4 : 2.8 });
+      this.rig.frame(V(r.x, baseY, r.z), r.heading, height, region, screen, {
+        side: r.area === "house" ? 0.12 : 0.3,
+        minDistance: r.area === "house" ? 2.4 : 2.8,
+        occlusion: this.residentOcclusion(r)
+      });
     } else if (t.creature) {
       const c = t.creature;
       this.rig.frame(V(c.x, 0, c.z), c.heading, Math.max(0.8, c.animal.height), region, screen, { side: 0.35, minDistance: 2.6 + c.animal.length * 0.5 });
     }
   }
 
+  private residentOcclusion(resident: Resident): (position: THREE.Vector3) => number {
+    const scenery = (this.world.area === "house" ? this.world.house.group : this.world.town.group).children.filter((object) => object instanceof THREE.Mesh);
+    const headY = resident.headWorld().y;
+    const feetY = resident.ch.group.position.y;
+    const samples = Array.from({ length: 6 }, (_, index) =>
+      V(resident.x, feetY + 0.15 + (headY - feetY - 0.2) * index / 5, resident.z)
+    );
+    const ray = new THREE.Raycaster();
+    const direction = new THREE.Vector3();
+    return (position) => {
+      let hidden = 0;
+      for (const sample of samples) {
+        direction.subVectors(sample, position);
+        ray.near = 0.05;
+        ray.far = direction.length() - 0.3;
+        ray.set(position, direction.normalize());
+        if (ray.intersectObjects(scenery, false).length) hidden++;
+      }
+      return hidden / samples.length;
+    };
+  }
+
   async endTalk(): Promise<void> {
     const t = this.talk;
-    if (!t || this.drawingBusy) return;
+    if (!t || this.mode !== "talk") return;
     this.speech.closeMic();
     tts.cancel();
     this.currentLine = null;
@@ -584,7 +568,7 @@ export class Game {
   /** Something the student said (voice, typed, or a hint they chose). */
   utter(alternatives: string[], via: Via): void {
     const t = this.talk;
-    if (!t || this.mode !== "talk" || this.drawingBusy) return;
+    if (!t || this.mode !== "talk" || !alternatives.some((text) => text.trim())) return;
     const names = [t.npc.name, ...t.npc.name.split(" ")];
     const parsed = bestParse(alternatives, { names });
     const before = t.rec.history.length;
@@ -592,16 +576,13 @@ export class Game {
     for (const it of t.rec.history.slice(before)) this.view.appendHistory(it, (text) => this.replay(text));
     const gained = (res.gained.communication ?? 0) + (res.gained.discovery ?? 0);
     if (gained > 0) this.addScore(gained);
-    if (res.opened) {
-      this.pad.locked = false;
-      this.view.setLock(false, true);
-      this.view.makeBtn.disabled = this.pad.empty;
-      this.view.system("You can draw now!", "描けるようになったよ！");
-      sfx.pop();
-    }
     this.react(res.reply.emotion);
+    if (res.solved && res.acceptedObjectId && t.resident) {
+      void this.completeAnswer(t, res.acceptedObjectId, res.reply.lines);
+      return;
+    }
     void this.speakLines(res.reply.lines).then(() => {
-      if (res.reply.end) void this.endTalk();
+      if (res.reply.end && this.talk === t) void this.endTalk();
     });
     const demo = res.reply.demonstrate;
     if (demo && t.creature) void this.world.clock.wait(0.6).then(() => this.scenes.demonstrate(t.creature!, demo.ability, demo.can));
@@ -655,6 +636,7 @@ export class Game {
   }
 
   private replay(text: string): void {
+    if (this.mode !== "talk") return;
     tts.cancel();
     if (this.speech.state === "listening") return;
     void this.speakOne(text);
@@ -681,7 +663,7 @@ export class Game {
       head.y += 0.15;
       const s = this.project(head);
       const text = this.currentLine.text;
-      this.view.bubble("talk", s.on ? text : null, s.x, s.y, false, () => this.replay(text));
+      this.view.talkBubble(s.on ? text : null, s.x, s.y, () => this.replay(text));
     } else this.view.bubble("talk", null);
     // Short remarks from others.
     for (const [id, l] of this.ambientLines) {
@@ -718,7 +700,7 @@ export class Game {
 
   private toggleHints(): void {
     const t = this.talk;
-    if (!t) return;
+    if (!t || this.mode !== "talk") return;
     if (this.view.hintsOpen) {
       this.view.hideHints();
       return;
@@ -748,208 +730,62 @@ export class Game {
     if (!t) return;
     const lv = Math.min(4, (this.hintLevels.get(topic.id) ?? 1) + 1);
     this.hintLevels.set(topic.id, lv);
-    if (lv === 4) noteHint(t.rec, topic.full);
+    if (lv === 4 && topic.askable !== false) noteHint(t.rec, topic.full);
     this.renderHints();
   }
 
   // -------------------------------------------------------------------------
-  // Drawing
+  // Successful answers
   // -------------------------------------------------------------------------
 
-  readonly canonical = (label: string) => objectForLabel(label)?.id ?? label;
-
-  async make(): Promise<void> {
-    const t = this.talk;
-    if (!t || !this.recognizer || this.pad.empty || this.pad.locked || this.drawingBusy) return;
-    const rec = this.recognizer.recognize(this.pad.strokes);
-    const id = identify(rec, this.canonical);
-    if (id.kind === "unclear") {
-      this.view.shakePad();
-      sfx.unsure();
-      if (id.reason === "empty") this.view.system("Draw a little more!", "もう少し描いてみよう");
-      else if (id.reason === "shape") this.view.system("Hmm, what is it? Add some details!", "なにかな？もう少し描き足そう");
-      else this.view.system("I can't tell what it is. Try again!", "何かわからないよ。もう一度描いてみよう");
-      return;
+  /** The existing creation spot in front of the resident or on Hana's plate. */
+  private spawnPoint(r: Resident, def: ObjectDef): P & { y: number } {
+    if (r.id === "hana") {
+      const plate = this.world.house.anchors.plate;
+      return { x: plate.x, z: plate.z, y: plate.y };
     }
-    if (id.kind === "choose") {
-      sfx.unsure();
-      this.view.showChooser(
-        id.options.map((o) => ({ label: o.label, en: this.nameFor(o.label), ja: maybeObj(o.label)?.ja ?? objectForLabel(o.label)?.ja ?? "" })),
-        (label) => void this.proceed(label),
-        () => {
-          this.view.system("OK! Draw it again.", "もう一度描いてみよう");
-        }
-      );
-      return;
-    }
-    await this.proceed(id.label);
+    const holdable = def.kind === "food" || def.kind === "drink" || def.id === "guitar";
+    const dist = def.kind === "vehicle" || def.size === "big" ? 1.9 : def.kind === "animal" ? 1.6 : 0.9;
+    const baseY = r.id === "yui" ? LAYOUT.stage.h : 0;
+    return {
+      x: r.x + Math.sin(r.heading) * dist,
+      z: r.z + Math.cos(r.heading) * dist,
+      y: baseY + (holdable ? 0.85 : 0)
+    };
   }
 
-  private nameFor(label: string): string {
-    const o = maybeObj(label) ?? objectForLabel(label);
-    if (o) return aName(o);
-    const t = talkThing(label.replace(/-/g, " "));
-    return t ? `${/^[aeiou]/.test(t.word) ? "an" : "a"} ${t.word}` : labelName(label);
-  }
+  private async completeAnswer(t: Talk, objectId: string, lines: string[]): Promise<void> {
+    const r = t.resident!;
+    // Take ownership synchronously, before speech or the first animation frame.
+    this.mode = "success";
+    this.phase = "confirmation";
+    this.view.lockConversation(true);
+    this.view.hud.inert = true;
+    document.getElementById("settings")!.classList.add("hidden");
+    document.getElementById("journal")!.classList.add("hidden");
+    this.view.hideHints();
+    this.speech.closeMic();
+    this.speechGen++;
+    tts.cancel();
+    await this.speakLines(lines);
 
-  /** Where a creation appears for this resident. */
-  private spawnPoint(t: Talk, def: ObjectDef | undefined): P & { y?: number } {
-    const holdable = def && (def.kind === "food" || def.kind === "drink" || ["guitar", "teddy bear", "flower", "book", "hat", "crown", "umbrella", "bat", "racket", "baseball"].includes(def.id));
-    if (t.resident) {
-      const r = t.resident;
-      if (r.id === "hana" && def && (def.kind === "food" || def.kind === "drink")) {
-        const plate = this.world.house.anchors.plate;
-        return { x: plate.x, z: plate.z, y: plate.y };
-      }
-      const dist = def && (def.kind === "vehicle" || def.size === "big") ? 1.9 : def?.kind === "animal" ? 1.6 : 0.9;
-      const x = r.x + Math.sin(r.heading) * dist;
-      const z = r.z + Math.cos(r.heading) * dist;
-      const baseY = r.id === "yui" ? LAYOUT.stage.h : 0;
-      return { x, z, y: holdable && def?.kind !== "animal" ? baseY + 0.85 : baseY };
-    }
-    const c = t.creature!;
-    return { x: c.x + Math.sin(c.heading) * (0.5 + c.animal.length * 0.5), z: c.z + Math.cos(c.heading) * (0.5 + c.animal.length * 0.5), y: 0 };
+    this.currentLine = null;
+    this.view.retract(true);
+    await this.world.clock.wait(0.35);
+    const def = obj(objectId);
+    const at = this.spawnPoint(r, def);
+    this.phase = "materialize";
+    this.materializeStart = this.world.clock.t;
+    const entity = await this.scenes.materialize(def, at, r.area, angleTo(at, r.pos));
+    this.phase = "scene";
+    await this.success(t, entity);
   }
-
-  async proceed(label: string): Promise<void> {
-    const t = this.talk;
-    if (!t || this.drawingBusy) return;
-    this.drawingBusy = true;
-    try {
-      this.speech.abort();
-      this.view.hideHints();
-      const def = maybeObj(label) ?? objectForLabel(label);
-      const thumb = this.pad.thumbnail();
-      const name = this.nameFor(label);
-      this.view.retract(true);
-      const at = this.spawnPoint(t, def);
-      const screen = this.project(V(at.x, (at.y ?? 0) + 0.3, at.z));
-      await this.view.flyer(thumb, name, this.pad.rect(), screen);
-      let entity: Entity | null = null;
-      const area = t.resident?.area ?? t.creature?.area ?? "town";
-      const face = t.resident ? angleTo(at, t.resident.pos) : 0;
-      if (def) entity = await this.scenes.materialize(def, at, area, face);
-      else {
-        this.fx.burst("sparkle", V(at.x, (at.y ?? 0) + 0.5, at.z), 20, 1);
-        this.fx.burst("poof", V(at.x, (at.y ?? 0) + 0.5, at.z), 8, 1);
-        sfx.poof();
-      }
-      const before = t.rec.history.length;
-      const result = draw(t.rec, t.npc, { o: def, label }, thumb, t.creature?.def);
-      for (const it of t.rec.history.slice(before)) this.view.appendHistory(it, (text) => this.replay(text));
-      this.react(result.verdict.emotion);
-      if (!def) this.view.system("My magic can't make that yet.", "まだ作れないみたい");
-      if (result.solved && entity && t.resident) {
-        sfx.success();
-        this.pad.clear();
-        await this.speakLines(result.verdict.lines);
-        await this.success(t, entity);
-        return;
-      }
-      if (result.verdict.accept && entity) {
-        await this.speakLines(result.verdict.lines);
-        if (t.resident) await this.scenes.use(t.resident, entity);
-        else if (t.creature && entity instanceof Prop) await this.feed(t.creature, entity);
-        else if (entity instanceof Creature) entity.home = entity.pos;
-        if (entity instanceof Prop && entity.amount > 0 && !this.scenes.isAttached(entity) && !entity.holder) entity.leftover = true;
-      } else {
-        sfx.no();
-        await this.speakLines(result.verdict.lines);
-        if (entity) await this.leftover(entity, t);
-      }
-      this.scenes.pruneLeftovers();
-      this.pad.clear();
-      this.view.retract(false);
-      requestAnimationFrame(() => this.frameTalk());
-    } finally {
-      this.drawingBusy = false;
-      this.save();
-    }
-  }
-
-  /** An unwanted creation stays in the world (within limits). */
-  private async leftover(e: Entity, t: Talk): Promise<void> {
-    if (e instanceof Prop && e.def.long && !e.def.tags.includes("rideable") && e.def.id !== "skateboard") e.lie = true;
-    if (e instanceof Creature) {
-      e.owner = null;
-      if (e.def.needsWater) {
-        await this.scenes.toPond(e);
-        this.view.system(`The ${e.def.name} went to the pond!`, "池へ行ったよ");
-      } else if (e.def.tags.includes("pet") && this.pets.length < 2) {
-        e.follow = this.world.player;
-        e.owner = "player";
-        this.pets.push(e);
-        this.view.system(`The ${e.def.name} likes you! It follows you.`, "あなたについてくるよ");
-      } else e.home = e.pos;
-      return;
-    }
-    e.leftover = true;
-    // Food on the table, everything else on the ground beside the resident.
-    if (t.resident?.id === "hana" && (e.def.kind === "food" || e.def.kind === "drink")) {
-      const table = LAYOUT.interior;
-      const n = this.world.props.filter((p) => p.leftover && p.area === "house").length;
-      const spot = { x: table.origin.x + table.table.x - 0.7 + (n % 4) * 0.45, z: table.origin.z + table.table.z + 0.25, y: 0.78 + (e.lie ? e.model.radius * 0.9 : 0) };
-      await this.glide(e, spot, 0.6);
-      return;
-    }
-    const r = t.resident ?? null;
-    const side = r ? r.heading + Math.PI / 2 : 0;
-    const base = r ? { x: r.x, z: r.z } : { x: e.x, z: e.z };
-    const n = this.world.props.filter((p) => p.leftover).length;
-    const spot = { x: base.x + Math.sin(side) * (1.2 + (n % 3) * 0.5), z: base.z + Math.cos(side) * (1.2 + (n % 3) * 0.5), y: r?.id === "yui" ? LAYOUT.stage.h : 0 };
-    if (e.def.id === "sailboat") {
-      await this.glide(e, { ...this.world.pondPoint(0.4), y: 0.1 }, 2.2, 3);
-      e.path = [this.world.pondPoint(0.5), this.world.pondPoint(0.5), this.world.pondPoint(0.5)];
-      e.speed = 0.6;
-      return;
-    }
-    if (e.lie) spot.y += e.model.radius * 0.9;
-    await this.glide(e, spot, 0.6);
-    if (e.def.tags.includes("ball")) e.physics = true;
-  }
-
-  private async glide(p: Prop, to: P & { y?: number }, seconds: number, hop = 0.3): Promise<void> {
-    const from = { x: p.x, y: p.y, z: p.z };
-    const t0 = this.world.clock.t;
-    await this.world.clock.until(() => {
-      const k = Math.min(1, (this.world.clock.t - t0) / seconds);
-      p.x = from.x + (to.x - from.x) * k;
-      p.z = from.z + (to.z - from.z) * k;
-      p.y = from.y + ((to.y ?? 0) - from.y) * k + Math.sin(k * Math.PI) * hop;
-      return k >= 1;
-    }, seconds + 1);
-  }
-
-  private async feed(c: Creature, food: Prop): Promise<void> {
-    c.busy = true;
-    c.heading = angleTo(c.pos, food.pos);
-    c.animal.motion = "eat";
-    for (let i = 0; i < 3; i++) {
-      await this.world.clock.wait(0.8);
-      sfx.bite();
-      food.amount = 1 - (i + 1) / 3;
-      food.object.scale.setScalar(Math.max(0.2, 0.3 + food.amount * 0.7));
-      this.fx.burst("crumb", food.object.position.clone().add(V(0, 0.1, 0)), 6, 0.5);
-    }
-    this.world.removeProp(food);
-    this.fx.burst("heart", V(c.x, c.animal.height + 0.3, c.z), 6, 1);
-    c.animal.motion = "idle";
-    c.busy = false;
-  }
-
-  // -------------------------------------------------------------------------
-  // Success and lasting change
-  // -------------------------------------------------------------------------
 
   private async success(t: Talk, e: Entity): Promise<void> {
     const r = t.resident!;
-    this.mode = "cinematic";
-    this.currentLine = null;
-    this.speech.abort();
     r.talkingToPlayer = false;
     r.ch.gaze = null;
     r.idle = null;
-    this.accepted[r.id] = e.def.id;
     this.fx.burst("star", r.headWorld(), 14, 1);
     // A gentle arc in front of the resident (never behind walls or the stage).
     const orbit = (radius: number, height: number) => this.rig.orbitAround(V(r.x, r.id === "yui" ? LAYOUT.stage.h : 0, r.z), radius, height, 0.3, r.heading, 0.55);
@@ -1030,27 +866,25 @@ export class Game {
         }
         break;
       }
+      default:
+        await this.scenes.use(r, e);
     }
     sfx.success();
     this.applyCompleted(r.id, e.def.id, e);
+    this.accepted[r.id] = e.def.id;
+    this.scenes.prunePondAnimals();
     const points = t.rec.points;
     this.addScore(points.solution + points.efficiency, false);
-    this.view.setScore(this.score, true);
     this.refreshPicnic();
+    this.phase = "score";
     this.save();
     await this.view.scoreCard(points);
-    await this.closeAfterSuccess();
-    if (!this.partyDone && PICNIC_PIECES.every((p) => this.records.get(p.npc)?.status === "done")) await this.party();
-  }
-
-  private async closeAfterSuccess(): Promise<void> {
-    this.drawingBusy = false;
-    this.speech.closeMic();
     this.view.closeEncounter();
-    if (this.talk?.resident) this.talk.resident.talkingToPlayer = false;
+    this.view.hud.inert = false;
     this.talk = null;
-    this.mode = "explore";
-    this.rig.follow(V(this.world.player.x, 0, this.world.player.z));
+    this.phase = null;
+    if (this.picnicReady()) await this.party();
+    else this.mode = "explore";
   }
 
   /** The lasting change after someone is helped (also rebuilt when loading). */
@@ -1113,41 +947,15 @@ export class Game {
     this.view.setPicnic(PICNIC_PIECES.map((p) => ({ name: npcDef(p.npc).name.replace(/^(Grandpa|Grandma|Ms\.) /, ""), done: this.records.get(p.npc)?.status === "done" })));
   }
 
+  private picnicReady(): boolean {
+    return !this.partyDone && PICNIC_PIECES.every((p) => this.records.get(p.npc)?.status === "done");
+  }
+
   private addScore(n: number, float = true): void {
     if (n <= 0) return;
     this.score += n;
     this.view.setScore(this.score, true);
     if (float) this.view.floatPoints(n);
-  }
-
-  /** A leftover car gets a driver: Mr. Mori now delivers by car. */
-  private maybeDriveCar(): void {
-    const car = this.world.props.find((p) => p.def.id === "car" && p.leftover && !p.rider && p.area === "town");
-    const mori = this.world.resident("mori");
-    if (!car || mori.mount || mori.busy || mori.talkingToPlayer || this.mode === "cinematic") return;
-    car.leftover = false;
-    mori.busy = true;
-    void this.world.walkTo(mori, { x: car.x - 1, z: car.z + 1 }).then(() => {
-      mori.mount = car;
-      car.rider = mori;
-      mori.ch.lift = 0.35;
-      mori.ch.seat = 0;
-      mori.ch.base = "sit";
-      mori.busy = false;
-      const loop: P[] = [{ x: car.x, z: 8 }, { x: 60, z: 8 }, { x: 60, z: 10 }, { x: -60, z: 10 }, { x: -60, z: 8 }];
-      let i = 0;
-      mori.routine = () => {
-        mori.ch.base = "sit";
-        mori.ch.lift = 0.35;
-        mori.ch.doArms("hold");
-        if (!car.path.length) {
-          car.speed = 5;
-          car.path = [loop[i]];
-          i = (i + 1) % loop.length;
-          if (i === 0) i = 1;
-        }
-      };
-    });
   }
 
   // -------------------------------------------------------------------------
@@ -1164,6 +972,7 @@ export class Game {
     if (pl.area !== "town") {
       pl.area = "town";
       this.world.setArea("town");
+      this.rig.followOffset.set(0, 10.5, 12.5);
     }
     const Pc = LAYOUT.picnic;
     const blanket = this.world.town.anchors.blanket;
@@ -1268,9 +1077,8 @@ export class Game {
     for (const [id, rec] of this.records) {
       if (id.startsWith("creature:")) continue;
       const def = npcDef(id);
-      const lines = rec.history.filter((h) => h.who !== "drawing").slice(-6).map((h) => (h.who === "player" ? `You: ${h.text}` : h.who === "npc" ? `${def.name}: ${h.text}` : h.text));
-      const thumbs = rec.history.filter((h) => h.thumb).map((h) => h.thumb!);
-      entries.push({ name: def.name, status: rec.status === "done" ? "Helped! ★" : def.challenge ? "Still needs help" : "Friend", lines, thumbs });
+      const lines = rec.history.slice(-6).map((h) => (h.who === "player" ? `You: ${h.text}` : h.who === "npc" ? `${def.name}: ${h.text}` : h.text));
+      entries.push({ name: def.name, status: !def.challenge ? "Friend" : rec.status === "done" ? "Helped! ★" : "Still needs help", lines });
     }
     this.view.journal(entries);
   }
@@ -1291,15 +1099,17 @@ export class Game {
         const info = game.engine.renderer_info;
         return {
           mode: game.mode,
+          phase: game.phase,
+          materializeProgress: game.phase === "materialize" ? Math.min(1, (game.world.clock.t - game.materializeStart) / MATERIALIZE_SECONDS) : null,
+          cameraSettled: !game.rig.settling(),
           area: game.world.area,
           player: { x: game.world.player.x, z: game.world.player.z },
           talking: t?.id ?? null,
-          canvasOpen: t ? !game.pad.locked : null,
           score: game.score,
           mic: game.speech.state,
-          records: Object.fromEntries([...game.records].map(([id, r]) => [id, { status: r.status, unlocked: r.unlocked, points: r.points, wrong: r.wrong, history: r.history.length }])),
-          props: game.world.props.map((p) => ({ id: p.def.id, x: p.x, z: p.z, y: p.y, leftover: p.leftover, area: p.area })),
-          creatures: game.world.creatures.map((c) => ({ id: c.def.id, x: c.x, z: c.z, owner: c.owner, inWater: c.inWater })),
+          records: Object.fromEntries([...game.records].map(([id, r]) => [id, { status: r.status, accepted: r.accepted, points: { ...r.points }, wrong: r.wrong, history: r.history.length }])),
+          props: game.world.props.map((p) => ({ id: p.def.id, x: p.x, z: p.z, y: p.y, area: p.area })),
+          creatures: game.world.creatures.map((c) => ({ id: c.def.id, x: c.x, z: c.z, owner: c.owner, inWater: c.inWater, busy: c.busy, lift: c.animal.lift })),
           residents: Object.fromEntries([...game.world.residents].map(([id, r]) => [id, { x: r.x, z: r.z, area: r.area, base: r.ch.base, arms: r.ch.arms, mount: r.mount?.def.id ?? null }])),
           drawCalls: info.calls,
           triangles: info.triangles,
@@ -1307,11 +1117,20 @@ export class Game {
           scale: game.engine.scale,
           action: game.action ? game.action.kind : null,
           soccer: Boolean(game.scenes.soccer),
+          soccerPlayers: game.scenes.soccer?.players.map((r) => r.id) ?? [],
           partyDone: game.partyDone
         };
       },
       rects() {
-        return { draw: rect(document.getElementById("drawPanel")), talk: rect(document.getElementById("talkPanel")), pad: rect(game.pad.canvas), make: rect(game.view.makeBtn), mic: rect(game.view.micBtn) };
+        return {
+          talk: rect(document.getElementById("talkPanel")),
+          history: rect(game.view.history),
+          speak: rect(document.getElementById("speak")),
+          hints: rect(game.view.hints),
+          bubble: rect(document.querySelector('.bubble[data-id="talk"]')),
+          mic: rect(game.view.micBtn),
+          free: game.view.freeRegion()
+        };
       },
       /** Screen box (CSS px) of a resident from feet to head top. */
       npcBox(id: string) {
@@ -1330,22 +1149,7 @@ export class Game {
       /** Fraction of sample points on the resident (feet to head) hidden by scenery from the camera. */
       npcOcclusion(id: string) {
         const r = game.world.residents.get(id);
-        if (!r) return 1;
-        const cam = game.engine.camera.position.clone();
-        const scenery = (game.world.area === "house" ? game.world.house.group : game.world.town.group).children.filter((o) => o instanceof THREE.Mesh);
-        const top = new THREE.Vector3();
-        r.ch.headTop.getWorldPosition(top);
-        const feetY = r.ch.group.position.y;
-        let hidden = 0;
-        const n = 6;
-        for (let i = 0; i < n; i++) {
-          const p = V(r.x, feetY + 0.15 + ((top.y - feetY - 0.2) * i) / (n - 1), r.z);
-          const dir = p.clone().sub(cam);
-          const dist = dir.length();
-          const ray = new THREE.Raycaster(cam, dir.normalize(), 0.05, dist - 0.3);
-          if (ray.intersectObjects(scenery, false).length) hidden++;
-        }
-        return hidden / n;
+        return r ? game.residentOcclusion(r)(game.engine.camera.position) : 1;
       },
       teleport(x: number, z: number, area: "town" | "house" = "town") {
         const pl = game.world.player;
@@ -1390,7 +1194,7 @@ export class Game {
         game.timeScale = s;
       },
       busy() {
-        return game.drawingBusy || game.mode === "cinematic";
+        return game.mode === "success" || game.mode === "cinematic";
       },
       /** Largest waveform swing seen over `ms` (the fake test microphone beeps once a second). */
       async micWave(ms = 2500) {
@@ -1412,12 +1216,6 @@ export class Game {
       },
       party() {
         void game.party();
-      },
-      /** Recognise what is on the canvas now (diagnostics). */
-      identifyPad() {
-        if (!game.recognizer) return null;
-        const rec = game.recognizer.recognize(game.pad.strokes);
-        return { identity: identify(rec, game.canonical), ranked: rec.ranked.slice(0, 5), ink: rec.ink, size: rec.size, points: game.pad.strokes.reduce((a, s) => a + s.length, 0) };
       },
       saveNow() {
         game.save();

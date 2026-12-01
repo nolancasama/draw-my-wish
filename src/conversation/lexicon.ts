@@ -1,6 +1,6 @@
 /**
  * Words the conversation engine understands, and the facts it knows about
- * words that can be talked about but not drawn yet ("talk-only": tomato,
+ * words without a completion model ("talk-only": tomato,
  * cucumber, rice, piano...). NPCs can like, dislike or discuss them
  * truthfully; only library objects (data/objects.ts) can be created.
  */
@@ -27,7 +27,7 @@ function t(word: string, kind: TalkThing["kind"], tags: string[], extra: Partial
   return { word, plural: plural ?? (/(s|sh|ch|x|o)$/.test(word) ? word + "es" : /[^aeiou]y$/.test(word) ? word.slice(0, -1) + "ies" : word + "s"), kind, tags, ...extra };
 }
 
-/** Things NPCs can talk about but the sketch model cannot draw. */
+/** Things NPCs can discuss without a matching completion model. */
 export const TALK: readonly TalkThing[] = [
   t("tomato", "food", ["vegetable"], { colors: ["red"], round: true, size: "small" }),
   t("cucumber", "food", ["vegetable"], { colors: ["green"], long: true, size: "small" }),
@@ -229,7 +229,7 @@ export const NUMBERS: Record<string, number> = {
   zero: 0, no: 0, one: 1, a: 1, an: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10
 };
 
-/** Extra spoken forms for library objects (beyond id, name, plural and model labels). */
+/** Extra spoken forms for library objects, beyond id, name, plural and aliases in the object data. */
 const OBJECT_SYNONYMS: Record<string, string[]> = {
   apple: ["apples"],
   "ice cream": ["icecream", "ice-cream", "ice creams", "soft serve", "ice cream cone"],
