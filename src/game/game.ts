@@ -6,10 +6,12 @@
 import * as THREE from "three";
 import { LAYOUT, SATO_DOOR } from "../data/layout.ts";
 import { NPCS, PICNIC_PIECES, npc as npcDef, type NpcDef } from "../data/npcs.ts";
+import { TUTORIAL, type MysteryDef } from "../data/mysteries.ts";
 import { aName, obj, type ObjectDef } from "../data/objects.ts";
 import { begin, newRecord, noteHint, say, type EncounterRecord, type Via } from "../conversation/encounter.ts";
 import { hintTopics, type HintTopic } from "../conversation/hints.ts";
 import { bestParse } from "../conversation/nlu.ts";
+import { applyJudgment, getMystery, judge, newQuizState, potentialPoints, revealNext, type QuizState } from "../conversation/quiz.ts";
 import type { Emotion } from "../conversation/engine.ts";
 import { SpeechInput } from "../speech/input.ts";
 import { requestMicPermission } from "../speech/recognition.ts";
@@ -17,11 +19,11 @@ import { tts } from "../speech/tts.ts";
 import { sfx } from "../audio/sfx.ts";
 import { Engine } from "../world/engine.ts";
 import { Effects } from "../world/effects.ts";
-import { CameraRig } from "../world/camera.ts";
+import { CameraRig, visibleBounds } from "../world/camera.ts";
 import { buildInterior, buildTown } from "../world/town.ts";
 import { View } from "../ui/view.ts";
 import { WORLD } from "./config.ts";
-import { clearSave, loadSave, writeSave, type SaveData, type Settings } from "./save.ts";
+import { clearSave, createSave, loadSave, writeSave, type SaveData, type Settings } from "./save.ts";
 import { MATERIALIZE_SECONDS, Scenes, type Entity } from "./scenes.ts";
 import { Creature, Prop, Resident, World, angleTo } from "./world.ts";
 import type { P } from "../world/nav.ts";
@@ -29,12 +31,24 @@ import type { P } from "../world/nav.ts";
 type Mode = "title" | "explore" | "talk" | "success" | "cinematic";
 type SuccessPhase = "confirmation" | "materialize" | "scene" | "score";
 
+const TUTORIAL_STEPS = ["approach", "talk", "next", "replay", "japanese", "answer"] as const;
+type TutorialStep = typeof TUTORIAL_STEPS[number];
+const TUTORIAL_TEXT: Record<TutorialStep, string> = {
+  approach: "矢印キーか地面をタップして、Mr. Mori に近づこう。",
+  talk: "「話しかける」を押して、クイズの練習をしよう。",
+  next: "ヒント 1 を読んだら、「次のヒント」を押そう。",
+  replay: "スピーカーボタンを押して、ヒントをもう一度聞こう。",
+  japanese: "「日本語」を押して、ヒントの意味を見てみよう。",
+  answer: "答えを英語で話すか、入力して「答える」を押そう。"
+};
+
 interface Talk {
   id: string;
   npc: NpcDef;
   rec: EncounterRecord;
   resident?: Resident;
   creature?: Creature;
+  quiz?: { mystery: MysteryDef; state: QuizState; practice: boolean };
 }
 
 type Action = { kind: "talk"; resident?: Resident; creature?: Creature } | { kind: "enter" } | { kind: "exit" };
@@ -62,6 +76,7 @@ export class Game {
   accepted: Record<string, string> = {};
   partyDone = false;
   settings: Settings = { slow: false, sound: true, typeOnly: false };
+  private saved!: SaveData;
   private keys = new Set<string>();
   private hintLevels = new Map<string, number>();
   private speechQueue: Promise<void> = Promise.resolve();
@@ -71,6 +86,10 @@ export class Game {
   private pendingTalk: Resident | Creature | null = null;
   private phase: SuccessPhase | null = null;
   private materializeStart = 0;
+  private reward: { direction: THREE.Vector3; entity?: Entity } | null = null;
+  private readonly rewardResidentBox = new THREE.Box3();
+  private readonly rewardObjectBox = new THREE.Box3();
+  private readonly rewardFrameBox = new THREE.Box3();
   private moveHintUntil = 0;
   timeScale = 1;
   private instantVoice: boolean;
@@ -102,10 +121,10 @@ export class Game {
 
   async boot(): Promise<void> {
     const save = loadSave();
-    if (save) {
-      this.restore(save);
-      writeSave(save);
-    } else this.setupFresh();
+    const params = new URLSearchParams(location.search);
+    const seed = params.has("seed") ? Number(params.get("seed")) : NaN;
+    this.restore(save ?? createSave(Number.isSafeInteger(seed) ? seed : undefined, params.getAll("mystery")));
+    this.save();
     this.wireUI();
     this.view.setScore(this.score);
     this.refreshPicnic();
@@ -129,7 +148,7 @@ export class Game {
     // Yui stands up on the stage.
     if (r.id === "yui") r.ch.lift = LAYOUT.stage.h;
     if (r.def.challenge && this.records.get(r.id)?.status !== "done") r.idle = this.scenes.waitingIdle(r);
-    else if (r.def.route) this.scenes.startRoute(r);
+    else if (r.def.route && (r.id !== TUTORIAL.npc || this.saved.tutorial.done)) this.scenes.startRoute(r);
     else if (r.id === "riku" && this.records.get("mei")?.status !== "done") r.idle = this.scenes.waitingIdle(r);
     else r.idle = this.scenes.happyIdle(r);
     if (r.id === "jiro") {
@@ -146,6 +165,7 @@ export class Game {
   }
 
   private restore(s: SaveData): void {
+    this.saved = s;
     for (const [id, r] of Object.entries(s.records)) this.records.set(id, r);
     this.score = s.score;
     this.accepted = s.accepted;
@@ -166,6 +186,8 @@ export class Game {
   private applySettings(): void {
     tts.setRate(this.settings.slow ? 0.78 : 1);
     sfx.setMuted(!this.settings.sound);
+    tts.setMuted(!this.settings.sound);
+    if (!this.settings.sound) tts.cancel();
     if (this.settings.typeOnly) this.speech.markUnavailable("settings");
     (document.getElementById("setSlow") as HTMLInputElement).checked = this.settings.slow;
     (document.getElementById("setSound") as HTMLInputElement).checked = this.settings.sound;
@@ -176,7 +198,45 @@ export class Game {
     // Save a completed answer together with its world changes and points.
     if (this.phase && this.phase !== "score") return;
     const pondAnimals = this.world.creatures.filter((c) => c.owner === "pond").map((c) => ({ id: c.def.id, x: c.x, z: c.z }));
-    writeSave({ v: 2, records: Object.fromEntries(this.records), score: this.score, accepted: this.accepted, pondAnimals, partyDone: this.partyDone, settings: this.settings });
+    Object.assign(this.saved, {
+      records: Object.fromEntries(this.records), score: this.score, accepted: this.accepted,
+      pondAnimals, partyDone: this.partyDone, settings: this.settings
+    });
+    writeSave(this.saved);
+  }
+
+  private get tutorialStep(): TutorialStep | undefined {
+    if (this.saved.tutorial.done) return undefined;
+    return TUTORIAL_STEPS[Math.min(this.saved.tutorial.step ?? 0, TUTORIAL_STEPS.length - 1)];
+  }
+
+  private advanceTutorial(from: TutorialStep): void {
+    if (this.tutorialStep !== from) return;
+    this.saved.tutorial.step = TUTORIAL_STEPS.indexOf(from) + 1;
+    this.refreshTutorial();
+    if (this.talk?.quiz?.practice) this.renderQuiz();
+    this.save();
+  }
+
+  private refreshTutorial(): void {
+    const step = this.tutorialStep;
+    const visible = step && (this.mode === "explore" || (this.mode === "talk" && this.talk?.quiz?.practice));
+    this.view.tutorial(visible ? step : null, visible ? TUTORIAL_TEXT[step] : undefined);
+  }
+
+  private finishTutorial(): void {
+    this.saved.tutorial = { done: true };
+    this.scenes.startRoute(this.world.resident(TUTORIAL.npc));
+    this.refreshTutorial();
+    this.save();
+  }
+
+  private restart(): void {
+    clearSave();
+    const url = new URL(location.href);
+    url.searchParams.delete("seed");
+    url.searchParams.delete("mystery");
+    location.replace(url);
   }
 
   // -------------------------------------------------------------------------
@@ -186,24 +246,26 @@ export class Game {
   private wireUI(): void {
     const $ = (id: string) => document.getElementById(id)!;
     $("startBtn").addEventListener("click", () => void this.start());
-    $("newBtn").addEventListener("click", () => {
-      clearSave();
-      location.reload();
-    });
+    $("newBtn").addEventListener("click", () => this.restart());
     this.view.actionBtn.addEventListener("click", () => this.doAction());
     this.view.micBtn.addEventListener("click", () => {
-      if (this.mode !== "talk") return;
+      if (this.mode !== "talk" || !this.canAnswer()) return;
       sfx.unlock();
       if (this.view.hintsOpen) this.view.hideHints();
       this.speech.toggle();
     });
     $("hintBtn").addEventListener("click", () => this.toggleHints());
+    $("nextHint").addEventListener("click", () => this.nextHint());
+    $("tutorialSkip").addEventListener("click", () => {
+      if (!this.tutorialStep) return;
+      if (this.talk?.quiz?.practice) void this.endTalk();
+      this.finishTutorial();
+    });
     $("hintsClose").addEventListener("click", () => this.view.hideHints());
     $("leaveBtn").addEventListener("click", () => void this.endTalk());
     this.view.typeRow.addEventListener("submit", (e) => {
       e.preventDefault();
       const text = this.view.typeInput.value.trim();
-      if (!text) return;
       this.view.typeInput.value = "";
       this.utter([text], "typed");
     });
@@ -232,9 +294,7 @@ export class Game {
       location.reload();
     });
     $("resetBtn").addEventListener("click", () => {
-      if (!confirm("Start over? / 最初からやり直しますか？")) return;
-      clearSave();
-      location.reload();
+      if (confirm("最初からやり直しますか？ / Start over?")) this.restart();
     });
     window.addEventListener("keydown", (e) => {
       if ((e.target as HTMLElement)?.tagName === "INPUT") return;
@@ -257,6 +317,7 @@ export class Game {
     this.view.hud.classList.remove("hidden");
     this.mode = "explore";
     this.moveHintUntil = this.world.clock.t + 9;
+    this.refreshTutorial();
     if (this.picnicReady()) {
       await this.party();
       return;
@@ -282,6 +343,7 @@ export class Game {
     this.fx.update(dt);
     if (this.mode === "explore" || this.mode === "title") this.rig.follow(V(this.world.player.x, 0, this.world.player.z));
     this.rig.update(rawDt);
+    if (this.reward) this.frameReward(rawDt);
     this.world.focus.copy(this.rig.target);
     this.world.player.object.visible = this.mode === "explore" || this.mode === "title";
     this.world.player.shadow.visible = this.world.player.object.visible;
@@ -307,11 +369,16 @@ export class Game {
       pl.walkingKeys = true;
       this.pendingTalk = null;
     }
+    const host = this.world.resident(TUTORIAL.npc);
+    if (pl.area === host.area && Math.hypot(pl.x - host.x, pl.z - host.z) < WORLD.talkRange) this.advanceTutorial("approach");
     // Arrived at a tapped resident?
     if (this.pendingTalk && !pl.walking()) {
       const t = this.pendingTalk;
       this.pendingTalk = null;
-      if (Math.hypot(t.x - pl.x, t.z - pl.z) < WORLD.talkRange + 0.8) void this.startTalk(t instanceof Resident ? { resident: t } : { creature: t });
+      // The practice encounter starts with a Talk press after the approach.
+      if (!(t === host && this.tutorialStep === "talk") && Math.hypot(t.x - pl.x, t.z - pl.z) < WORLD.talkRange + 0.8) {
+        void this.startTalk(t instanceof Resident ? { resident: t } : { creature: t });
+      }
     }
     this.action = this.findAction();
     if (this.action?.kind === "talk") {
@@ -493,14 +560,124 @@ export class Game {
     this.talk = t;
     pl.heading = angleTo(pl.pos, a.resident?.pos ?? a.creature!.pos);
     this.hintLevels.clear();
-    const lines = begin(t.rec, t.npc, t.creature?.def);
-    this.view.openEncounter(t.npc.name);
-    this.view.renderHistory(t.rec.history, (text) => this.replay(text));
+    if (a.resident) t.quiz = this.quizFor(a.resident.id);
+    let first = false;
+    if (t.quiz) {
+      // A quiz encounter: no conversation history, just the hints.
+      first = t.rec.status === "new" && t.quiz.state.revealed === 1 && !t.quiz.state.wrong.length;
+      if (t.rec.status === "new") t.rec.status = "active";
+      this.view.openEncounter(t.npc.name, true);
+      this.renderQuiz();
+      this.advanceTutorial("talk");
+    } else {
+      const lines = begin(t.rec, t.npc, t.creature?.def);
+      this.view.openEncounter(t.npc.name);
+      this.view.renderHistory(t.rec.history, (text) => this.replay(text));
+      this.startTalkCommon();
+      await this.speakLines(lines);
+      return;
+    }
+    this.startTalkCommon();
+    this.save();
+    const quiz = t.quiz;
+    const intro = quiz.mystery.intro ?? (quiz.practice ? "Let's practice!" : "I have a quiz for you!");
+    if (first) await this.speakLines([intro, "What is it? Listen!", quiz.mystery.hints[0].en]);
+    else await this.speakLines(["Welcome back! What is it?"]);
+  }
+
+  private startTalkCommon(): void {
     this.view.lockConversation(false);
     this.view.setMic(this.speech.state === "success" || this.speech.state === "nospeech" ? "ready" : this.speech.state);
     if (this.speech.state === "success" || this.speech.state === "nospeech") this.speech.abort();
     this.frameTalk();
-    await this.speakLines(lines);
+  }
+
+  /** The quiz a resident offers now, if any (the practice quiz first). */
+  private quizFor(id: string): Talk["quiz"] {
+    if (id === TUTORIAL.npc && this.tutorialStep) {
+      this.saved.tutorial.quiz ??= newQuizState(TUTORIAL.id);
+      return { mystery: TUTORIAL, state: this.saved.tutorial.quiz, practice: true };
+    }
+    if (!npcDef(id).challenge || this.records.get(id)?.status === "done") return undefined;
+    const mystery = getMystery(this.saved.assignments[id] ?? "");
+    if (!mystery) return undefined;
+    this.saved.quizzes[id] ??= newQuizState(mystery.id);
+    return { mystery, state: this.saved.quizzes[id], practice: false };
+  }
+
+  private setQuizState(state: QuizState): void {
+    const t = this.talk;
+    if (!t?.quiz) return;
+    t.quiz.state = state;
+    if (t.quiz.practice) this.saved.tutorial.quiz = state;
+    else this.saved.quizzes[t.id] = state;
+  }
+
+  private quizPoints(): number {
+    const q = this.talk?.quiz;
+    if (!q) return 0;
+    // Practice mistakes cost nothing.
+    return potentialPoints(q.practice ? { ...q.state, wrong: [] } : q.state);
+  }
+
+  private renderQuiz(): void {
+    const t = this.talk;
+    if (!t?.quiz) return;
+    const step = t.quiz.practice ? this.tutorialStep ?? "answer" : undefined;
+    this.view.renderQuiz(t.quiz.mystery, t.quiz.state, this.quizPoints(), {
+      replay: (index) => this.replayHint(index),
+      japanese: () => this.advanceTutorial("japanese")
+    }, step);
+  }
+
+  private canAnswer(): boolean {
+    const q = this.talk?.quiz;
+    if (!q) return true;
+    return q.state.status === "open" && (!q.practice || this.tutorialStep === "answer");
+  }
+
+  private nextHint(): void {
+    const t = this.talk;
+    const q = t?.quiz;
+    if (!q || this.mode !== "talk" || q.state.revealed === 3 || q.state.status !== "open") return;
+    if (q.practice && this.tutorialStep !== "next" && this.tutorialStep !== "answer") return;
+    if (this.speech.state === "listening" || this.speech.state === "starting") this.speech.abort();
+    this.setQuizState(revealNext(q.state));
+    this.view.quizMessage("");
+    this.advanceTutorial("next");
+    this.renderQuiz();
+    this.save();
+    // A new hint is read aloud once.
+    this.speechGen++;
+    tts.cancel();
+    void this.speakLines([q.mystery.hints[q.state.revealed - 1].en]);
+  }
+
+  private replayHint(index: number): void {
+    const q = this.talk?.quiz;
+    if (!q || index >= q.state.revealed) return;
+    this.advanceTutorial("replay");
+    this.renderQuiz();
+    this.replay(q.mystery.hints[index].en);
+  }
+
+  /** A spoken or typed answer to the quiz. */
+  private answerQuiz(t: Talk, alternatives: string[]): void {
+    const q = t.quiz!;
+    if (!this.canAnswer()) return;
+    const result = judge(q.state, alternatives);
+    if (!(q.practice && result.kind !== "correct")) this.setQuizState(applyJudgment(q.state, result));
+    this.view.quizMessage("");
+    this.renderQuiz();
+    if (result.kind === "correct") {
+      void this.completeAnswer(t, result.objectId, [result.reply]);
+      return;
+    }
+    this.react(result.kind === "none" ? "think" : result.kind === "fitsButNotIt" ? "happy" : "no");
+    this.speechGen++;
+    tts.cancel();
+    void this.speakLines([result.reply]);
+    this.save();
   }
 
   /** Camera frames the resident in the part of the scene left of the conversation. */
@@ -568,7 +745,15 @@ export class Game {
   /** Something the student said (voice, typed, or a hint they chose). */
   utter(alternatives: string[], via: Via): void {
     const t = this.talk;
-    if (!t || this.mode !== "talk" || !alternatives.some((text) => text.trim())) return;
+    if (!t || this.mode !== "talk") return;
+    if (!alternatives.some((text) => text.trim())) {
+      if (t.quiz) this.view.quizMessage("英語で答えを入力してね。 / Type your answer.");
+      return;
+    }
+    if (t.quiz) {
+      this.answerQuiz(t, alternatives);
+      return;
+    }
     const names = [t.npc.name, ...t.npc.name.split(" ")];
     const parsed = bestParse(alternatives, { names });
     const before = t.rec.history.length;
@@ -770,15 +955,41 @@ export class Game {
     await this.speakLines(lines);
 
     this.currentLine = null;
-    this.view.retract(true);
     await this.world.clock.wait(0.35);
     const def = obj(objectId);
     const at = this.spawnPoint(r, def);
     this.phase = "materialize";
     this.materializeStart = this.world.clock.t;
-    const entity = await this.scenes.materialize(def, at, r.area, angleTo(at, r.pos));
+    // Keep the resident and the new object together beside the quiz panel.
+    this.reward = { direction: this.rig.rewardDirection() };
+    const entity = await this.scenes.materialize(def, at, r.area, angleTo(at, r.pos), (e) => {
+      if (this.reward) this.reward.entity = e;
+    });
     this.phase = "scene";
     await this.success(t, entity);
+  }
+
+  private frameReward(dt: number): void {
+    const r = this.talk?.resident;
+    const reward = this.reward;
+    if (!r || !reward) return;
+    const box = visibleBounds(r.ch.group, this.rewardFrameBox);
+    if (reward.entity) box.union(visibleBounds(reward.entity.object, this.rewardObjectBox));
+    this.rig.frameReward(box, reward.direction, this.view.freeRegion(), { w: window.innerWidth, h: window.innerHeight }, dt);
+  }
+
+  /** Test hook: the reward pair's screen box and the free area it must stay inside. */
+  private rewardShot(): { box: { left: number; right: number; top: number; bottom: number }; free: ReturnType<View["freeRegion"]> } | null {
+    const r = this.talk?.resident;
+    const e = this.reward?.entity;
+    if (!r || !e) return null;
+    const box = visibleBounds(r.ch.group, this.rewardResidentBox).union(visibleBounds(e.object, this.rewardObjectBox));
+    const pts: { x: number; y: number }[] = [];
+    for (const x of [box.min.x, box.max.x]) for (const y of [box.min.y, box.max.y]) for (const z of [box.min.z, box.max.z]) pts.push(this.project(V(x, y, z)));
+    return {
+      box: { left: Math.min(...pts.map((p) => p.x)), right: Math.max(...pts.map((p) => p.x)), top: Math.min(...pts.map((p) => p.y)), bottom: Math.max(...pts.map((p) => p.y)) },
+      free: this.view.freeRegion()
+    };
   }
 
   private async success(t: Talk, e: Entity): Promise<void> {
@@ -787,13 +998,13 @@ export class Game {
     r.ch.gaze = null;
     r.idle = null;
     this.fx.burst("star", r.headWorld(), 14, 1);
-    // A gentle arc in front of the resident (never behind walls or the stage).
-    const orbit = (radius: number, height: number) => this.rig.orbitAround(V(r.x, r.id === "yui" ? LAYOUT.stage.h : 0, r.z), radius, height, 0.3, r.heading, 0.55);
+    // Scenes that move away from the resident use their own shots.
+    // (Kenta keeps the reward framing: it follows him and the bike beside the panel.)
+    if (["mei", "sora", "ume"].includes(r.id)) this.reward = null;
     switch (r.id) {
       case "hana":
       case "jiro":
       case "rio": {
-        orbit(r.area === "house" ? 3.2 : 4.2, r.area === "house" ? 2.4 : 2.6);
         if (e instanceof Prop) {
           if (r.id === "jiro") {
             const door = this.world.house.objects.fridgeDoor;
@@ -804,16 +1015,8 @@ export class Game {
         break;
       }
       case "kenta": {
-        const follow = () => {
-          const m = r.mount;
-          if (m) this.rig.shot(V(m.x + 5, 4.5, m.z + 7), V(m.x, 0.8, m.z), 2);
-        };
         await this.scenes.ride(r, e);
-        const t0 = this.world.clock.t;
-        await this.world.clock.until(() => {
-          follow();
-          return this.world.clock.t - t0 > 7;
-        }, 9);
+        await this.world.clock.wait(7);
         if (this.records.get("mei")?.status === "done") void this.scenes.joinSoccer(r);
         break;
       }
@@ -831,7 +1034,6 @@ export class Game {
         break;
       }
       case "yui": {
-        orbit(5.5, 2.8);
         if (e instanceof Prop) {
           this.world.hold(r, null);
           await this.scenes.playGuitar(r, e, 6);
@@ -869,20 +1071,37 @@ export class Game {
       default:
         await this.scenes.use(r, e);
     }
+    const q = t.quiz!;
+    const we = r.def.speaksAs === "we";
+    await this.speakLines([`Thank you! ${we ? "We" : "I"} like ${we ? "our" : "my"} ${e.def.name}!`]);
     sfx.success();
-    this.applyCompleted(r.id, e.def.id, e);
-    this.accepted[r.id] = e.def.id;
-    this.scenes.prunePondAnimals();
-    const points = t.rec.points;
-    this.addScore(points.solution + points.efficiency, false);
-    this.refreshPicnic();
+    const points = q.state.points ?? this.quizPoints();
+    if (!q.practice) {
+      t.rec.status = "done";
+      t.rec.accepted = e.def.id;
+      this.applyCompleted(r.id, e.def.id, e);
+      this.accepted[r.id] = e.def.id;
+      this.saved.earnedPoints[r.id] = points;
+      this.scenes.prunePondAnimals();
+      this.addScore(points, false);
+      this.refreshPicnic();
+    }
     this.phase = "score";
     this.save();
-    await this.view.scoreCard(points);
+    this.view.showQuizPoints(points, q.practice);
+    await this.world.clock.wait(3);
+    this.view.hideQuizPoints();
+    this.reward = null;
     this.view.closeEncounter();
+    this.view.lockConversation(false);
     this.view.hud.inert = false;
+    this.currentLine = null;
     this.talk = null;
     this.phase = null;
+    if (q.practice) {
+      this.mode = "explore";
+      this.finishTutorial();
+    }
     if (this.picnicReady()) await this.party();
     else this.mode = "explore";
   }
@@ -1074,13 +1293,26 @@ export class Game {
 
   private openJournal(): void {
     const entries = [];
-    for (const [id, rec] of this.records) {
-      if (id.startsWith("creature:")) continue;
-      const def = npcDef(id);
-      const lines = rec.history.slice(-6).map((h) => (h.who === "player" ? `You: ${h.text}` : h.who === "npc" ? `${def.name}: ${h.text}` : h.text));
-      entries.push({ name: def.name, status: !def.challenge ? "Friend" : rec.status === "done" ? "Helped! ★" : "Still needs help", lines });
+    let completed = 0;
+    const total = NPCS.filter((n) => n.challenge).length;
+    for (const def of NPCS) {
+      if (!def.challenge) continue;
+      const rec = this.records.get(def.id);
+      const done = rec?.status === "done";
+      if (done) completed++;
+      if (!rec || rec.status === "new") continue;
+      const quiz = this.saved.quizzes[def.id];
+      const mystery = quiz && getMystery(quiz.mysteryId);
+      const lines: string[] = [];
+      if (done) {
+        const answer = this.accepted[def.id];
+        if (answer) lines.push(`✔ ${aName(obj(answer))}`);
+        lines.push(`${this.saved.earnedPoints[def.id] ?? 0} ポイント`);
+      }
+      if (mystery && quiz) mystery.hints.slice(0, quiz.revealed).forEach((h, i) => lines.push(`HINT ${i + 1}: ${h.en}`));
+      entries.push({ name: def.name, status: done ? "クリア! ★" : "クイズ中", lines });
     }
-    this.view.journal(entries);
+    this.view.journal(entries, { completed, total, score: this.score });
   }
 
   // -------------------------------------------------------------------------
@@ -1118,7 +1350,13 @@ export class Game {
           action: game.action ? game.action.kind : null,
           soccer: Boolean(game.scenes.soccer),
           soccerPlayers: game.scenes.soccer?.players.map((r) => r.id) ?? [],
-          partyDone: game.partyDone
+          partyDone: game.partyDone,
+          accepted: { ...game.accepted },
+          quizzes: JSON.parse(JSON.stringify(game.saved.quizzes)) as SaveData["quizzes"],
+          earnedPoints: { ...game.saved.earnedPoints },
+          assignments: { ...game.saved.assignments },
+          seed: game.saved.seed,
+          tutorial: { done: game.saved.tutorial.done, step: game.tutorialStep ?? null }
         };
       },
       rects() {
@@ -1145,6 +1383,10 @@ export class Game {
         }
         const s = pts.map((p) => game.project(p));
         return { left: Math.min(...s.map((p) => p.x)), right: Math.max(...s.map((p) => p.x)), top: Math.min(...s.map((p) => p.y)), bottom: Math.max(...s.map((p) => p.y)) };
+      },
+      /** Screen box of the resident and reward object while it is framed (null otherwise). */
+      rewardShot() {
+        return game.rewardShot();
       },
       /** Fraction of sample points on the resident (feet to head) hidden by scenery from the camera. */
       npcOcclusion(id: string) {

@@ -2,10 +2,9 @@ import { describe, expect, it } from "vitest";
 import { OBJECTS, aName, obj } from "../data/objects.ts";
 import { NPCS, npc } from "../data/npcs.ts";
 import { parse, bestParse } from "./nlu.ts";
-import { begin, ctxFor, newRecord, noteHint, say, total, type EncounterRecord } from "./encounter.ts";
+import { begin, ctxFor, newRecord, say, type EncounterRecord } from "./encounter.ts";
 import { hintNamesAnswer, hintTopics } from "./hints.ts";
 import { check, classifyTurn, evaluateAnswer } from "./engine.ts";
-import { SCORING } from "../game/config.ts";
 import { hasAnimal } from "../world/animals.ts";
 import { hasModel } from "../world/models.ts";
 
@@ -341,55 +340,6 @@ describe("mystery riddle", () => {
     expect(duck.reply.lines.join(" ")).toMatch(/Close|No, it isn't/);
     expect(propose(rec, "frog").solved).toBe(false);
     for (const o of OBJECTS) expect(propose(start("ume"), o.id).solved, o.id).toBe(o.id === "penguin");
-  });
-});
-
-describe("scoring", () => {
-  it("rewards a communicator more than a pure guesser", () => {
-    const g = start("hana");
-    for (const id of ["apple", "banana", "carrot", "pizza", "cake", "potato", "broccoli"]) propose(g, id);
-    const c = start("hana");
-    for (const q of ["What do you want to eat?", "What color is it?", "Is it long?", "Is it big?", "What does it look like?", "Do you like carrots?"]) ask(c, q);
-    propose(c, "broccoli");
-    expect(g.status).toBe("done");
-    expect(c.status).toBe("done");
-    expect(total(g.points)).toBeLessThanOrEqual(60);
-    expect(total(c.points)).toBeGreaterThanOrEqual(80);
-    expect(total(c.points)).toBeGreaterThan(total(g.points) + 30);
-    expect(g.points.communication).toBe(SCORING.guessCommCap);
-    expect(g.points.discovery).toBe(0);
-  });
-
-  it("gives nothing for repeated questions or proposals and caps English points", () => {
-    const rec = start("ume");
-    const first = ask(rec, "Can it fly?");
-    expect(first.gained.communication).toBeGreaterThan(0);
-    expect(ask(rec, "Can it fly?").gained.communication ?? 0).toBe(0);
-    expect(ask(rec, "can it fly").gained.communication ?? 0).toBe(0);
-    expect(ask(rec, "banana phone yesterday").gained.communication ?? 0).toBe(0);
-    expect(ask(rec, "Duck?").gained.communication).toBe(2);
-    expect(ask(rec, "Duck?").gained.communication ?? 0).toBe(0);
-    expect(ask(rec, "Fish?").gained.communication).toBe(2);
-    expect(ask(rec, "Is it a swan?").gained.communication).toBe(2);
-    expect(ask(rec, "Is it a turtle?").gained.communication ?? 0).toBe(0);
-    expect(rec.guessCommunication).toBe(SCORING.guessCommCap);
-    for (const q of ["Can it swim?", "Can it walk?", "Can it jump?", "Can it run?", "Can it climb?", "Is it big?", "Is it small?", "Is it black?", "Is it white?", "Is it a bird?", "Does it have wings?", "How many legs does it have?"]) ask(rec, q);
-    expect(rec.points.communication).toBe(30);
-  });
-
-  it("scores full sentences above fragments for both questions and proposals", () => {
-    expect(ask(start("ume"), "Can it swim?").gained.communication).toBe(6);
-    expect(ask(start("ume"), "Swim?").gained.communication).toBe(2);
-    expect(ask(start("ume"), "Is it a penguin?").gained.communication).toBe(6);
-    expect(ask(start("ume"), "Penguin?").gained.communication).toBe(2);
-  });
-
-  it("gives half credit for reading a hint and no English points for tapping it", () => {
-    const spoken = start("ume");
-    noteHint(spoken, "Can it swim?");
-    expect(ask(spoken, "Can it swim?").gained.communication).toBe(3);
-    const tapped = start("ume");
-    expect(ask(tapped, "Can it swim?", "hint").gained).toEqual({ discovery: 2.5 });
   });
 });
 

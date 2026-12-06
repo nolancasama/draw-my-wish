@@ -2,8 +2,10 @@
  * All DOM rendering. The game decides; the view shows. Panels float over
  * the live 3D scene; nothing replaces it.
  */
-import type { HistoryItem, Points } from "../conversation/encounter.ts";
+import type { HistoryItem } from "../conversation/encounter.ts";
 import type { HintTopic } from "../conversation/hints.ts";
+import type { QuizState } from "../conversation/quiz.ts";
+import type { MysteryDef } from "../data/mysteries.ts";
 import type { MicState } from "../speech/input.ts";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -15,7 +17,7 @@ const MIC_TEXT: Record<MicState, [string, string]> = {
   processing: ["Processing...", "認識中"],
   success: ["Talk", "話す"],
   nospeech: ["I couldn't hear you.", "もう一度話してね"],
-  unavailable: ["No microphone - type below", "マイクなしモード"]
+  unavailable: ["No microphone. You can type!", "マイクなしモード。英語を入力してね。"]
 };
 
 
@@ -28,6 +30,8 @@ export class View {
   readonly typeRow = $<HTMLFormElement>("typeRow");
   readonly typeInput = $<HTMLInputElement>("typeInput");
   readonly hints = $("hints");
+  private quizHints = $("quizHints");
+  private quizInputEnabled = true;
   private wave = $<HTMLCanvasElement>("wave");
   private waveG = this.wave.getContext("2d")!;
   private bubbles = new Map<string, HTMLElement>();
@@ -46,7 +50,7 @@ export class View {
   setPicnic(pieces: { name: string; done: boolean }[]): void {
     const row = $("picnic");
     const done = pieces.filter((p) => p.done).length;
-    row.innerHTML = `<span class="chip picnic-label">🧺 Picnic ${done}/${pieces.length}</span>` + pieces.map((p) => `<span class="chip${p.done ? " done" : ""}"><i>${p.done ? "★" : ""}</i>${p.name}</span>`).join("");
+    row.innerHTML = `<span class="chip picnic-label">🧺 ピクニック ${done}/${pieces.length}</span>` + pieces.map((p) => `<span class="chip${p.done ? " done" : ""}"><i>${p.done ? "★" : ""}</i>${p.name}</span>`).join("");
   }
 
   showAction(en: string, ja: string): void {
@@ -63,20 +67,115 @@ export class View {
     delete this.actionBtn.dataset.en;
   }
 
-  openEncounter(name: string): void {
+  openEncounter(name: string, quiz = false): void {
     $("talkName").textContent = name;
-    this.encounter.classList.remove("hidden", "retracted");
+    this.encounter.setAttribute("aria-label", quiz ? "スリーヒントクイズ" : "会話 / Conversation");
+    this.encounter.classList.toggle("quiz-open", quiz);
+    this.encounter.classList.remove("hidden");
+    $("quiz").classList.toggle("hidden", !quiz);
+    this.history.classList.toggle("hidden", quiz);
+    $("typeSend").querySelector(".en")!.textContent = quiz ? "Submit Answer" : "Say";
+    $("typeSend").querySelector(".ja")!.textContent = quiz ? "答える" : "伝える";
+    this.quizHints.replaceChildren();
+    this.quizInputEnabled = true;
+    this.typeInput.disabled = false;
+    $<HTMLButtonElement>("typeSend").disabled = false;
+    if (quiz) this.typeInput.value = "";
+    this.quizMessage("");
+    this.hideQuizPoints();
     this.hideHints();
   }
 
   closeEncounter(): void {
     this.encounter.classList.add("hidden");
+    $("tutorialHome").append($("tutorial"));
     this.hideHints();
   }
 
+  renderQuiz(
+    mystery: MysteryDef,
+    state: QuizState,
+    points: number,
+    actions: { replay: (index: number) => void; japanese: (index: number) => void },
+    tutorialStep?: string
+  ): void {
+    const open = state.status === "open";
+    const practice = tutorialStep !== undefined;
+    const next = $<HTMLButtonElement>("nextHint");
+    next.disabled = !open || state.revealed === 3 || (practice && tutorialStep !== "next" && tutorialStep !== "answer");
+    next.classList.toggle("tutorial-target", tutorialStep === "next");
+    $("quizPotential").textContent = String(points);
+    this.quizInputEnabled = open && (!practice || tutorialStep === "answer");
+    this.typeInput.disabled = !this.quizInputEnabled;
+    $<HTMLButtonElement>("typeSend").disabled = !this.quizInputEnabled;
+    this.typeRow.classList.toggle("tutorial-target", tutorialStep === "answer");
+    this.setMicDisabled(this.micBtn.dataset.state as MicState);
 
-  retract(on: boolean): void {
-    this.encounter.classList.toggle("retracted", on);
+    mystery.hints.forEach((hint, index) => {
+      let row = this.quizHints.children[index] as HTMLLIElement | undefined;
+      if (!row) {
+        const template = $<HTMLTemplateElement>("quizHintTemplate");
+        row = template.content.firstElementChild!.cloneNode(true) as HTMLLIElement;
+        row.dataset.hint = String(index + 1);
+        row.querySelector(".hint-number")!.textContent = `HINT ${index + 1}`;
+        this.quizHints.appendChild(row);
+      }
+      const revealed = index < state.revealed;
+      row.dataset.revealed = String(revealed);
+      row.querySelector(".hint-en")!.textContent = revealed ? hint.en : "?????";
+      const replay = row.querySelector<HTMLButtonElement>(".hint-replay")!;
+      replay.classList.toggle("hidden", !revealed);
+      replay.disabled = !open || (practice && tutorialStep === "next");
+      replay.classList.toggle("tutorial-target", revealed && tutorialStep === "replay");
+      replay.setAttribute("aria-label", `ヒント ${index + 1} をもう一度聞く / Replay hint ${index + 1}`);
+      replay.onclick = () => actions.replay(index);
+
+      const japanese = row.querySelector<HTMLElement>(".hint-ja")!;
+      japanese.id = `quizTranslation${index + 1}`;
+      japanese.textContent = revealed ? hint.ja : "";
+      const translate = row.querySelector<HTMLButtonElement>(".hint-translate")!;
+      translate.classList.toggle("hidden", !revealed);
+      translate.disabled = !open || tutorialStep === "next" || tutorialStep === "replay";
+      translate.classList.toggle("tutorial-target", revealed && tutorialStep === "japanese");
+      translate.setAttribute("aria-controls", japanese.id);
+      translate.setAttribute("aria-label", `ヒント ${index + 1} の日本語`);
+      translate.onclick = () => {
+        const showing = !japanese.classList.toggle("hidden");
+        translate.setAttribute("aria-expanded", String(showing));
+        if (showing) actions.japanese(index);
+      };
+    });
+  }
+
+  quizMessage(text: string): void {
+    const message = $("quizMessage");
+    message.textContent = text;
+    message.classList.toggle("hidden", !text);
+  }
+
+  tutorial(step: string | null, text = ""): void {
+    const tutorial = $("tutorial");
+    tutorial.classList.toggle("hidden", step === null);
+    if (step === null) {
+      delete tutorial.dataset.step;
+      return;
+    }
+    tutorial.dataset.step = step;
+    const message = $("tutorialText");
+    if (message.textContent !== text) message.textContent = text;
+    const inQuiz = this.encounter.classList.contains("quiz-open") && !this.encounter.classList.contains("hidden");
+    const container = $(inQuiz ? "quizTutorial" : "tutorialHome");
+    if (tutorial.parentElement !== container) container.append(tutorial);
+  }
+
+  showQuizPoints(points: number, practice: boolean): void {
+    $("quizEarnedLabel").textContent = practice ? "れんしゅうポイント" : "ポイント獲得";
+    $("quizEarned").textContent = `+${points}`;
+    $("quizPoints").classList.remove("hidden");
+  }
+
+  hideQuizPoints(): void {
+    $("quizPoints").classList.add("hidden");
   }
 
   renderHistory(items: HistoryItem[], onReplay: (text: string) => void): void {
@@ -92,7 +191,7 @@ export class View {
       li.textContent = it.text;
       const b = document.createElement("button");
       b.className = "replay";
-      b.setAttribute("aria-label", "Play again");
+      b.setAttribute("aria-label", "もう一度聞く / Play again");
       b.textContent = "🔊";
       b.addEventListener("click", () => onReplay(it.text));
       li.appendChild(b);
@@ -113,22 +212,31 @@ export class View {
   }
 
   lockConversation(locked: boolean): void {
+    $<HTMLButtonElement>("leaveBtn").disabled = locked;
     this.encounter.inert = locked;
+    this.history.inert = locked;
+    this.quizHints.inert = locked;
+    $("quizFooter").inert = locked;
+    $("speak").inert = locked;
   }
 
   setMic(state: MicState): void {
     const b = this.micBtn;
     b.className = `mic-btn ${state}`;
-    b.disabled = state === "processing" || state === "unavailable";
     b.dataset.state = state;
+    this.setMicDisabled(state);
     const [en, ja] = MIC_TEXT[state];
     const st = $("micStatus");
     st.dataset.state = state;
     st.querySelector(".en")!.textContent = en;
     st.querySelector(".ja")!.textContent = ja;
-    b.setAttribute("aria-label", state === "listening" ? "Stop" : "Talk");
+    b.setAttribute("aria-label", state === "listening" ? "録音を止める / Stop" : "話す / Talk");
     if (state === "unavailable") this.typeRow.classList.remove("collapsed");
     if (state !== "listening") this.drawWave(null);
+  }
+
+  private setMicDisabled(state: MicState): void {
+    this.micBtn.disabled = !this.quizInputEnabled || state === "processing" || state === "unavailable";
   }
 
   /** Live microphone waveform (null = flat line). */
@@ -203,21 +311,6 @@ export class View {
     return !this.hints.classList.contains("hidden");
   }
 
-
-  scoreCard(p: Points): Promise<void> {
-    const total = p.solution + p.communication + p.discovery + p.efficiency;
-    $("scoreTotal").textContent = `+${Math.round(total)}`;
-    const part = (en: string, ja: string, v: number) => `<div class="part"><b>${Math.round(v)}</b>${en}<br><span class="ja">${ja}</span></div>`;
-    $("scoreParts").innerHTML = part("Solved", "解決", p.solution) + part("English", "英語", p.communication) + part("Clues", "手がかり", p.discovery) + part("Smart", "工夫", p.efficiency);
-    const card = $("scoreCard");
-    card.classList.remove("hidden");
-    return new Promise((resolve) => {
-      $("continueBtn").onclick = () => {
-        card.classList.add("hidden");
-        resolve();
-      };
-    });
-  }
 
   banner(en: string, ja: string, ms = 2500): Promise<void> {
     const b = $("banner");
@@ -311,16 +404,17 @@ export class View {
     return { left: 16, right: Math.max(100, panel.left - 16), top: Math.max(56, this.hud.getBoundingClientRect().bottom + 8), bottom: window.innerHeight - 16 };
   }
 
-  journal(entries: { name: string; status: string; lines: string[] }[]): void {
+  journal(entries: { name: string; status: string; lines: string[] }[], progress: { completed: number; total: number; score: number }): void {
     const body = $("journalBody");
     body.innerHTML = "";
-    if (!entries.length) body.textContent = "Talk to people in the town! / 町の人に話しかけよう！";
+    $("journalProgress").textContent = `クリア ${progress.completed}/${progress.total}　合計ポイント ${progress.score}`;
+    if (!entries.length) body.textContent = "町の人に話しかけよう！";
     for (const e of entries) {
       const div = document.createElement("div");
       div.className = "journal-entry";
       div.innerHTML = `<h3></h3><div class="lines"></div>`;
       div.querySelector("h3")!.textContent = `${e.name} - ${e.status}`;
-      div.querySelector(".lines")!.textContent = e.lines.join("  •  ");
+      div.querySelector(".lines")!.textContent = e.lines.join("\n");
       body.appendChild(div);
     }
     $("journal").classList.remove("hidden");

@@ -1,8 +1,9 @@
 // Smoke test of a deployed (or local) build: loads the game, starts it, talks
-// to Yui, asks about her wish and proposes an answer through the typing UI.
+// to Yui and solves her Three Hint Quiz through the typing UI.
 //   node tests/support/test-lock.mjs -- "node scripts/smoke.mjs https://nolancasama.github.io/draw-my-wish/"
 // Exits non-zero on failure or console errors.
 import { chromium } from "@playwright/test";
+import assert from "node:assert/strict";
 
 const url = process.argv[2];
 if (!url) {
@@ -15,34 +16,48 @@ const errors = [];
 page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
 page.on("pageerror", (e) => errors.push(e.message));
 let ok = false;
-try {
-  const sep = url.includes("?") ? "&" : "?";
-  await page.goto(`${url}${sep}test&reset`);
-  await page.waitForFunction(() => window.__dmwReady === true, null, { timeout: 60_000 });
-  await page.click("#startBtn");
-  await page.evaluate(() => window.__dmw.goTo("yui"));
-  await page.waitForFunction(() => window.__dmw.talk("yui"), null, { timeout: 10_000 });
-  await page.locator("#history .msg.npc").first().waitFor();
-  if (await page.locator("#typeRow").evaluate((el) => el.classList.contains("collapsed"))) await page.click("#keysBtn");
-  for (const [text, reply] of [
-    ["What do you want to do?", "I want to play an instrument!"],
-    ["Can I have a hint?", "It has strings!"],
-    ["Do you want to play the guitar?", "A guitar! Thank you! Listen!"]
-  ]) {
-    await page.fill("#typeInput", text);
-    await page.press("#typeInput", "Enter");
-    await page.locator("#history .msg.npc", { hasText: reply }).waitFor({ state: "attached" });
+
+async function precondition(description, reach) {
+  try {
+    await reach();
+  } catch (error) {
+    throw new Error(`HARNESS_PRECONDITION_FAILED: ${description}`, { cause: error });
   }
-  await page.waitForSelector("#scoreCard:not(.hidden)", { timeout: 60_000 });
+}
+
+try {
+  const target = new URL(url);
+  for (const name of ["test", "reset", "fakemic"]) target.searchParams.set(name, "1");
+  target.searchParams.set("seed", "314");
+  target.searchParams.set("mystery", "yui:yui-guitar-strings");
+  await precondition("game starts and the tutorial is skipped", async () => {
+    await page.goto(target.href);
+    await page.waitForFunction(() => window.__dmwReady === true, null, { timeout: 60_000 });
+    await page.click("#startBtn");
+    await page.click("#tutorialSkip");
+  });
+  await precondition("Yui's first hint and typing controls are available", async () => {
+    assert(await page.evaluate(() => window.__dmw.goTo("yui") && window.__dmw.talk("yui")));
+    await page.locator('#quizHints [data-hint="1"][data-revealed="true"]').waitFor();
+    await page.locator("#typeInput").waitFor();
+  });
+  await page.fill("#typeInput", "Is it a guitar?");
+  await page.press("#typeInput", "Enter");
+  await precondition("Yui reaches the earned-points display", () => page.locator("#quizPoints").waitFor({ timeout: 60_000 }));
   const st = await page.evaluate(() => window.__dmw.state());
-  ok = st.records.yui?.status === "done" && st.props.some((p) => p.id === "guitar") && st.score > 0;
+  assert.equal(await page.locator("#quizEarned").innerText(), "+100");
+  assert.equal(st.accepted.yui, "guitar");
+  assert.equal(st.earnedPoints.yui, 100);
+  assert.equal(st.score, 100);
+  assert(st.props.some((p) => p.id === "guitar"));
+  ok = true;
   const renderer = await page.evaluate(() => {
-    const gl = document.createElement("canvas").getContext("webgl");
+    const gl = document.createElement("canvas").getContext("webgl2");
     const ext = gl?.getExtension("WEBGL_debug_renderer_info");
     return gl && ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)) : "unknown";
   });
   console.log(`[WebGL UNMASKED_RENDERER] ${renderer}`);
-  console.log(`yui: ${st.records.yui?.status}, score ${st.score}, draw calls ${st.drawCalls}`);
+  console.log(`Yui solved: ${st.accepted.yui}, score ${st.score}, draw calls ${st.drawCalls}`);
 } catch (e) {
   ok = false;
   console.log("FAILED:", e.message);

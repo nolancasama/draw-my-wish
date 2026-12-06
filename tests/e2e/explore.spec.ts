@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import { open, state, talkTo } from "./helpers.ts";
 
 test.describe("exploring the town", () => {
-  test("Mystery Town loads and opens a conversation without a sketch model or drawing controls", async ({ page }) => {
+  test("Mystery Town loads and opens a quiz without a sketch model or drawing controls", async ({ page }) => {
     const modelRequests: string[] = [];
     page.on("request", (request) => {
       if (new URL(request.url()).pathname.endsWith("/sketch-model.bin")) modelRequests.push(request.url());
@@ -10,7 +10,8 @@ test.describe("exploring the town", () => {
     await open(page);
     await expect(page).toHaveTitle("Mystery Town");
     await talkTo(page, "hana");
-    await expect(page.locator("#history")).toContainText("I'm hungry");
+    await expect(page.locator("#quiz")).toBeVisible();
+    await expect(page.locator('#quizHints .quiz-hint[data-hint="1"]')).toHaveAttribute("data-revealed", "true");
     await expect(page.locator("#drawPanel, #padHost, #makeBtn, #chooser, #flyer, canvas:not(#scene, #wave)")).toHaveCount(0);
     await expect(page.getByRole("button", { name: /make it/i })).toHaveCount(0);
     expect(modelRequests).toEqual([]);

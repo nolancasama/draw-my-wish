@@ -14,6 +14,47 @@ export interface Region {
   bottom: number;
 }
 
+const rigidBounds = new WeakMap<THREE.BufferGeometry, Map<number, THREE.Box3>>();
+
+/** Bound visible meshes, including the current pose of the town's rigid skins. */
+export function visibleBounds(root: THREE.Object3D, bounds: THREE.Box3): THREE.Box3 {
+  const part = new THREE.Box3();
+  const transform = new THREE.Matrix4();
+  bounds.makeEmpty();
+  root.updateWorldMatrix(true, true);
+  root.traverseVisible((object) => {
+    if (!(object instanceof THREE.Mesh)) return;
+    const { geometry } = object;
+    if (!(object instanceof THREE.SkinnedMesh)) {
+      if (!geometry.boundingBox) geometry.computeBoundingBox();
+      if (geometry.boundingBox) bounds.union(part.copy(geometry.boundingBox).applyMatrix4(object.matrixWorld));
+      return;
+    }
+    let boxes = rigidBounds.get(geometry);
+    if (!boxes) {
+      // Every vertex in our skins has weight 1 on a single bone. Cache its
+      // bind-pose box so fitting a reward only visits bones each frame.
+      boxes = new Map();
+      const positions = geometry.getAttribute("position");
+      const indices = geometry.getAttribute("skinIndex");
+      const point = new THREE.Vector3();
+      for (let i = 0; i < positions.count; i++) {
+        const bone = indices.getX(i);
+        let box = boxes.get(bone);
+        if (!box) boxes.set(bone, box = new THREE.Box3());
+        box.expandByPoint(point.fromBufferAttribute(positions, i));
+      }
+      rigidBounds.set(geometry, boxes);
+    }
+    const { bones, boneInverses } = object.skeleton;
+    for (const [i, box] of boxes) {
+      transform.multiplyMatrices(bones[i].matrixWorld, boneInverses[i]).multiply(object.bindMatrix);
+      bounds.union(part.copy(box).applyMatrix4(transform));
+    }
+  });
+  return bounds;
+}
+
 export class CameraRig {
   mode: "follow" | "frame" | "shot" = "follow";
   readonly target = new THREE.Vector3();
@@ -21,6 +62,7 @@ export class CameraRig {
   private wantTarget = new THREE.Vector3();
   private wantPos = new THREE.Vector3();
   private wantFilmOffset = 0;
+  private rewardDistance = 0;
   /** Follow offset (town vs interior). */
   followOffset = new THREE.Vector3(0, 10.5, 12.5);
   stiffness = 3.5;
@@ -119,6 +161,47 @@ export class CameraRig {
     this.stiffness = 2.6;
   }
 
+  /** Reuse the encounter angle, including the side chosen to avoid scenery. */
+  rewardDirection(): THREE.Vector3 {
+    this.rewardDistance = 0;
+    return this.wantPos.clone().sub(this.wantTarget).normalize();
+  }
+
+  /** Fit every corner of the animated pair into the available perspective frustum. */
+  frameReward(bounds: THREE.Box3, direction: THREE.Vector3, region: Region, screen: { w: number; h: number }, dt: number): void {
+    this.mode = "frame";
+    this.orbit = null;
+    const tangent = Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2));
+    const cx = (region.left + region.right) / 2 - screen.w / 2;
+    const rangeX = Math.max(12, (region.right - region.left) / 2 - 24) * 2 * tangent / screen.h;
+    const rangeY = Math.max(12, Math.min(screen.h / 2 - region.top, region.bottom - screen.h / 2) - 42) * 2 * tangent / screen.h;
+    const right = new THREE.Vector3(direction.z, 0, -direction.x).normalize();
+    const up = new THREE.Vector3().crossVectors(direction, right);
+    const center = bounds.getCenter(new THREE.Vector3());
+    const ease = 1 - Math.exp(-dt * 5);
+    if (this.rewardDistance) center.lerpVectors(this.target, center, ease);
+
+    let distance = 3;
+    const corner = new THREE.Vector3();
+    for (const x of [bounds.min.x, bounds.max.x]) {
+      for (const y of [bounds.min.y, bounds.max.y]) {
+        for (const z of [bounds.min.z, bounds.max.z]) {
+          corner.set(x, y, z).sub(center);
+          const depth = corner.dot(direction);
+          distance = Math.max(distance, depth + this.camera.near + 0.1,
+            depth + Math.abs(corner.dot(right)) / rangeX,
+            depth + Math.abs(corner.dot(up)) / rangeY);
+        }
+      }
+    }
+    // Pull back immediately when something enters the shot, then ease in.
+    this.rewardDistance = Math.max(distance, THREE.MathUtils.lerp(this.rewardDistance, distance, ease));
+    this.wantTarget.copy(center);
+    this.wantPos.copy(center).addScaledVector(direction, this.rewardDistance);
+    this.wantFilmOffset = -cx * (2 * tangent / screen.h) * this.camera.getFilmWidth();
+    this.snap();
+  }
+
   snap(): void {
     this.pos.copy(this.wantPos);
     this.target.copy(this.wantTarget);
@@ -151,6 +234,7 @@ export class CameraRig {
   private apply(): void {
     this.camera.position.copy(this.pos);
     this.camera.lookAt(this.target);
+    this.camera.updateMatrixWorld();
   }
 
   /** Is the camera still moving toward its goal? */

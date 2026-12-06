@@ -18,7 +18,7 @@ async function assertFraming(page: Page, id: string, maxOcclusion: number): Prom
     rects: window.__dmw.rects(),
     occlusion: window.__dmw.npcOcclusion(resident)
   }), id);
-  const { free, talk, history, speak, bubble, mic } = rects;
+  const { free, talk, speak, bubble, mic } = rects;
   expect(box.left).toBeGreaterThanOrEqual(free.left - 4);
   expect(box.right).toBeLessThanOrEqual(free.right + 4);
   expect((box.left + box.right) / 2, "resident centered in the free area").toBeLessThanOrEqual(683);
@@ -28,33 +28,54 @@ async function assertFraming(page: Page, id: string, maxOcclusion: number): Prom
   expect(bubble!.bottom, "bubble above the resident").toBeLessThanOrEqual(box.top + 10);
   expect(bubble!.top, "bubble inside the viewport").toBeGreaterThanOrEqual(0);
   expect(overlaps(bubble!, talk!)).toBe(false);
-  expect(history!.bottom).toBeLessThanOrEqual(speak!.top + 1);
-  expect(history!.width).toBeGreaterThanOrEqual(300);
   expect(mic!.width).toBeGreaterThanOrEqual(56);
-  const messageFontSize = await page.locator("#history .msg.npc").first().evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
-  expect(messageFontSize).toBeGreaterThanOrEqual(16);
+  expect(speak!.bottom).toBeLessThanOrEqual(768);
+}
 
-  await page.click("#hintBtn");
-  await expect(page.locator("#hints")).toBeVisible();
-  const withHints = await page.evaluate((resident) => ({
-    hints: window.__dmw.rects().hints!,
-    box: window.__dmw.npcBox(resident)!
-  }), id);
-  expect(overlaps(withHints.hints, withHints.box), "hint panel clear of the resident").toBe(false);
+async function assertQuizPanel(page: Page): Promise<void> {
+  await expect(page.locator("#quiz")).toBeVisible();
+  await expect(page.locator("#history")).toBeHidden();
+  // Reveal everything and open all Japanese help: the panel must still fit.
+  await page.locator("#nextHint").click();
+  await page.locator("#nextHint").click();
+  for (const n of [1, 2, 3]) await page.locator(`#quizHints .quiz-hint[data-hint="${n}"] .hint-translate`).click();
+  const size = await page.locator("#quizHints .hint-en").first().evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
+  expect(size, "hint sentences are large").toBeGreaterThanOrEqual(24);
+  for (const selector of ["#quizHints .quiz-hint[data-hint=\"3\"] .hint-ja", "#nextHint", "#quizPotential", "#typeInput", "#typeSend", "#micBtn"]) {
+    const r = (await page.locator(selector).boundingBox())!;
+    expect(r.y + r.height, `${selector} on screen`).toBeLessThanOrEqual(768);
+    expect(r.x + r.width, `${selector} on screen`).toBeLessThanOrEqual(1366);
+  }
+  const quiz = (await page.locator("#quiz").boundingBox())!;
+  const speak = (await page.locator("#speak").boundingBox())!;
+  expect(quiz.y + quiz.height, "quiz above the answer controls").toBeLessThanOrEqual(speak.y + 1);
 }
 
 test.describe("Chromebook layout (1366x768)", () => {
-  for (const id of ["kenta", "yui", "rio", "mei", "ume", "ben"]) {
-    test(`${id} is framed head-to-feet beside the conversation panels`, async ({ page }) => {
+  for (const id of ["kenta", "yui", "rio", "mei", "ume"]) {
+    test(`${id} is framed head-to-feet beside the quiz panel`, async ({ page }) => {
       await open(page);
       await assertFraming(page, id, 0.2);
+      await assertQuizPanel(page);
+      // The resident stays in view with every hint open.
+      const box = await page.evaluate((resident) => window.__dmw.npcBox(resident)!, id);
+      const talk = (await page.evaluate(() => window.__dmw.rects().talk))!;
+      expect(overlaps(box, talk)).toBe(false);
     });
   }
+
+  test("ben (ambient) is framed beside the conversation panels", async ({ page }) => {
+    await open(page);
+    await assertFraming(page, "ben", 0.2);
+    await expect(page.locator("#history")).toBeVisible();
+    await expect(page.locator("#quiz")).toBeHidden();
+  });
 
   test("Hana at the table is framed inside the house", async ({ page }) => {
     await open(page);
     // The table can hide seated legs while the head and body stay clear.
     await assertFraming(page, "hana", 0.5);
     expect((await state(page)).area).toBe("house");
+    await assertQuizPanel(page);
   });
 });

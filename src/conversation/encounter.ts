@@ -1,4 +1,4 @@
-/** A conversation's lasting record, scoring, and completion. */
+/** Chat history and the legacy game flow. Three Hint Quiz owns its progress and scoring in quiz.ts. */
 import { NON_DISCOVERY_FACTS, SCORING } from "../game/config.ts";
 import type { NpcDef } from "../data/npcs.ts";
 import type { ObjectDef } from "../data/objects.ts";

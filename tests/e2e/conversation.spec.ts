@@ -1,142 +1,123 @@
-import { expect, test } from "@playwright/test";
-import { ask, lastNpcLines, open, state, talkTo } from "./helpers.ts";
+import { expect, test, type Page } from "@playwright/test";
+import { TUTORIAL } from "../../src/data/mysteries.ts";
+import { ask, BUBBLE, finishSuccess, FRESH, hintRow, open, precondition, quizQuery, settle, state, submit, talkTo } from "./helpers.ts";
 
-test.describe("talking", () => {
-  test("Hana's history and deduction state stay when you come back", async ({ page }) => {
-    await open(page);
-    await page.evaluate(() => window.__dmw.teleport(-34, 2.6));
-    await page.keyboard.press("Space");
-    await expect.poll(async () => (await state(page)).area).toBe("house");
-    await talkTo(page, "hana");
-    await expect(page.locator("#history")).toContainText("I'm hungry");
-    await ask(page, "What do you want to eat?");
-    expect(await lastNpcLines(page, 1)).toContain("vegetable");
-    // Permanent likes vs today's wish, in any natural form.
-    await ask(page, "you like carrot?");
-    expect(await lastNpcLines(page, 1)).toMatch(/Yes, I do/);
-    await ask(page, "Do you want a carrot?");
-    expect(await lastNpcLines(page, 2)).toMatch(/I like carrots, but I don't want carrots today/);
-    await ask(page, "What colour is it?");
-    expect(await lastNpcLines(page, 1)).toContain("green");
-    const count = await page.locator("#history li").count();
-    const before = await state(page);
-    await page.click("#leaveBtn");
-    await expect(page.locator("#encounter")).toBeHidden();
-    await talkTo(page, "hana");
-    expect(await page.locator("#history li").count()).toBeGreaterThanOrEqual(count);
-    await expect(page.locator("#history")).toContainText("What colour is it?");
-    await expect(page.locator("#history")).toContainText("Do you want a carrot?");
-    expect((await state(page)).records.hana.wrong).toBe(1);
-    await ask(page, "What colour is it?");
-    expect((await state(page)).score).toBe(before.score);
+test("English hints reveal in order, each plays once, and Japanese help and replay are free", async ({ page }) => {
+  await page.addInitScript(() => {
+    const lines: string[] = [];
+    Object.defineProperty(window, "__testSpokenLines", { value: lines });
+    speechSynthesis.speak = (utterance) => {
+      lines.push(utterance.text);
+      utterance.dispatchEvent(new Event("end"));
+    };
   });
+  const spoken = () => page.evaluate(() =>
+    (window as unknown as { __testSpokenLines: string[] }).__testSpokenLines
+  );
+  await open(page, `fakemic&reset&seed=12&${quizQuery({ npc: "kenta", id: "kenta-bicycle" })}`);
+  await talkTo(page, "kenta");
+  const quiz = page.locator("#quiz");
+  await precondition("first quiz hint is available", () => expect(hintRow(page, 1)).toHaveAttribute("data-revealed", "true"));
+  await expect(quiz).toContainText("What is it?");
+  await expect(page.locator("#talkName")).toHaveText("Kenta");
+  await expect(page.locator("#history")).toBeHidden();
+  await expect(hintRow(page, 1).locator(".hint-en")).toHaveText("You can ride it.");
+  await expect(hintRow(page, 2).locator(".hint-en")).toHaveText("?????");
+  await expect(hintRow(page, 3).locator(".hint-en")).toHaveText("?????");
+  await expect(hintRow(page, 1).locator(".hint-ja")).toBeHidden();
+  await expect(quiz.locator("img, svg, canvas")).toHaveCount(0);
+  await expect(quiz).not.toContainText(/bicycle/i);
+  await expect.poll(spoken).toContain("You can ride it.");
+  const firstLines = await spoken();
+  expect(firstLines.indexOf("You can ride it.")).toBeGreaterThan(0);
+  expect(firstLines.filter((line) => line === "You can ride it.")).toHaveLength(1);
 
-  test("NPC lines can be replayed and the history scrolls back", async ({ page }) => {
-    await open(page);
-    await talkTo(page, "ume");
-    for (const q of ["Can it fly?", "Can it swim?", "Is it big?", "What color is it?", "How many legs does it have?", "Is it a bird?", "Where does it live?"]) await ask(page, q);
-    const scrollable = await page.locator("#history").evaluate((el) => el.scrollHeight > el.clientHeight);
-    expect(scrollable).toBe(true);
-    await page.locator("#history").evaluate((el) => (el.scrollTop = 0));
-    await expect(page.locator("#history .msg").first()).toBeInViewport();
-    await page.locator("#history .msg.npc").first().getByRole("button", { name: "Play again" }).click();
-    await expect(page.locator('.bubble[data-id="talk"]')).toHaveText("Hello, dear.");
+  await hintRow(page, 1).locator(".hint-translate").click();
+  await expect(hintRow(page, 1).locator(".hint-ja")).toHaveText("乗ることができます。");
+  await expect(hintRow(page, 1).locator(".hint-ja")).toBeVisible();
+  await expect(page.locator("#quizPotential")).toHaveText("100");
+  await hintRow(page, 1).locator(".hint-translate").click();
+  await expect(hintRow(page, 1).locator(".hint-ja")).toBeHidden();
+  await page.locator("#nextHint").click();
+  await expect(hintRow(page, 2).locator(".hint-en")).toHaveText("It has wheels.");
+  await expect(page.locator("#quizPotential")).toHaveText("75");
+  await expect.poll(spoken).toEqual([...firstLines, "It has wheels."]);
+
+  await hintRow(page, 1).locator(".hint-replay").click();
+  await expect.poll(spoken).toEqual([...firstLines, "It has wheels.", "You can ride it."]);
+  await expect(page.locator(BUBBLE)).toHaveText("You can ride it.");
+  await expect(page.locator("#quizPotential")).toHaveText("75");
+  await page.locator("#nextHint").click();
+  await expect(hintRow(page, 3).locator(".hint-en")).toHaveText("It has two wheels.");
+  await expect.poll(spoken).toEqual([...firstLines, "It has wheels.", "You can ride it.", "It has two wheels."]);
+  await expect(page.locator("#quizPotential")).toHaveText("50");
+  await expect(page.locator("#nextHint")).toBeDisabled();
+});
+
+async function expectStep(page: Page, name: string): Promise<void> {
+  await expect(page.locator("#tutorial")).toHaveAttribute("data-step", name);
+}
+
+async function approachHost(page: Page): Promise<void> {
+  await precondition("practice host is in town", async () => {
+    expect(await page.evaluate((npc) => window.__dmw.goTo(npc), TUTORIAL.npc)).toBe(true);
+    await expect(page.locator("#actionBtn")).toContainText("Talk to Mr. Mori");
   });
+}
 
-  test("hints suggest what to ask (Japanese first), unfold step by step, and never name the answer", async ({ page }) => {
-    await open(page);
-    await talkTo(page, "ume");
-    await page.click("#hintBtn");
-    await expect(page.locator("#hints")).toBeVisible();
-    const first = page.locator(".hint").first();
-    await expect(first.locator(".topic")).toHaveText(/[ぁ-んァ-ン一-龥]/);
-    await expect(first.locator(".full")).toHaveCount(0);
-    const topics = await page.locator(".hint").count();
-    for (let i = 0; i < topics; i++) {
-      const hint = page.locator(".hint").nth(i);
-      for (let step = 0; step < 3; step++) await hint.click();
-      await expect(hint.locator(".full")).toBeVisible();
-    }
-    await expect(page.locator("#hints")).not.toContainText(/penguin/i);
-    // A known answer drops out of the hints.
-    const asked = await page.locator(".hint").first().locator(".full").innerText();
-    await page.click("#hintsClose");
-    await ask(page, asked);
-    await page.click("#hintBtn");
-    await expect(page.locator("#hints")).not.toContainText(asked);
-  });
+test("practice waits for each action, resumes after reload, and shows points without adding to the score", async ({ page }) => {
+  await open(page, FRESH, "keep");
+  await expectStep(page, "approach");
+  await expect(page.locator("#tutorialSkip")).toHaveText("スキップ");
+  await page.locator("#settingsBtn").click();
+  await page.locator("#setSound").uncheck();
+  await page.locator("#settingsClose").click();
 
-  test("asking a hint never solves the challenge and answer guidance leaves the word blank", async ({ page }) => {
-    await open(page);
-    await talkTo(page, "ume");
-    await page.click("#hintBtn");
-    const hint = page.locator('.hint[data-topic="can_it_yn"]');
-    for (let i = 0; i < 3; i++) await hint.click();
-    await expect(hint.locator(".full")).toHaveText("Can it fly?");
-    await hint.locator(".say").click();
-    await expect(page.locator("#history .msg.player").last()).toContainText("Can it fly?");
-    await expect(page.locator("#history .msg.player .via").last()).toHaveText("💡");
-    expect(await lastNpcLines(page, 1)).toContain("No, it can't");
-    expect((await state(page)).records.ume).toMatchObject({ status: "active", wrong: 0, points: { solution: 0 } });
-    await expect(page.locator("#scoreCard")).toBeHidden();
+  await approachHost(page);
+  await expectStep(page, "talk");
+  await page.locator("#actionBtn").click();
+  await settle(page);
+  await expectStep(page, "next");
+  await expect(hintRow(page, 1).locator(".hint-en")).toHaveText(TUTORIAL.hints[0].en);
+  await expect(page.locator("#typeSend")).toBeDisabled();
+  await page.locator("#nextHint").click();
+  await expectStep(page, "replay");
+  await expect(hintRow(page, 2).locator(".hint-en")).toHaveText(TUTORIAL.hints[1].en);
 
-    await ask(page, "Can it swim?");
-    await ask(page, "What color is it?");
-    await page.click("#hintBtn");
-    const prompt = page.locator('.hint[data-topic="answer_prompt"]');
-    for (let i = 0; i < 3; i++) await prompt.click();
-    await expect(prompt.locator(".full")).toContainText("Is it a ...?");
-    await expect(prompt.locator(".say")).toHaveCount(0);
-    await expect(page.locator("#hints")).not.toContainText(/penguin/i);
-    expect((await state(page)).mode).toBe("talk");
-  });
+  await open(page, "test&fakemic&seed=12", "keep");
+  await approachHost(page);
+  await page.locator("#actionBtn").click();
+  await settle(page);
+  await expectStep(page, "replay");
+  await expect(hintRow(page, 2).locator(".hint-en")).toHaveText(TUTORIAL.hints[1].en);
+  await hintRow(page, 1).locator(".hint-replay").click();
+  await expectStep(page, "japanese");
+  await expect(hintRow(page, 1).locator(".hint-ja")).toBeHidden();
+  await hintRow(page, 1).locator(".hint-translate").click();
+  await expectStep(page, "answer");
+  await expect(hintRow(page, 1).locator(".hint-ja")).toBeVisible();
+  await submit(page, "strawberry");
+  await expect(page.locator(BUBBLE)).toHaveText("A strawberry isn't yellow!");
+  await expect(page.locator("#quizPotential")).toHaveText("75");
+  await expectStep(page, "answer");
+  await submit(page, "Is it a banana?");
+  await finishSuccess(page, 75);
+  await expect(page.locator("#tutorial")).toBeHidden();
+  const complete = await state(page);
+  expect(complete.tutorial.done).toBe(true);
+  expect(complete.score).toBe(0);
+  expect(complete.accepted).toEqual({});
+});
 
-  test("opening hints stops an active recording", async ({ page }) => {
-    await open(page);
-    await page.evaluate(() => window.__dmw.fakeSpeech({ alternatives: [], delayMs: 99999 }));
-    await talkTo(page, "ume");
-    await page.click("#micBtn");
-    await expect.poll(async () => (await state(page)).mic).toBe("listening");
-    await page.click("#hintBtn");
-    await expect(page.locator("#hints")).toBeVisible();
-    await expect.poll(async () => (await state(page)).mic).toBe("ready");
-  });
-
-  test("understands varied phrasing and recasts short questions", async ({ page }) => {
-    await open(page);
-    await talkTo(page, "ume");
-    await ask(page, "it can fly?");
-    expect(await lastNpcLines(page, 1)).toMatch(/Can it fly\? No, it can't/);
-    await ask(page, "Swim?");
-    expect(await lastNpcLines(page, 1)).toMatch(/Yes, it can/);
-    await ask(page, "um is it a bird");
-    expect(await lastNpcLines(page, 1)).toMatch(/Yes, it is/);
-    await ask(page, "blah banana phone yesterday seven");
-    expect(await lastNpcLines(page, 1)).toMatch(/Sorry|say it again/);
-  });
-
-  test("a repeated question earns nothing more", async ({ page }) => {
-    await open(page);
-    await talkTo(page, "ume");
-    await ask(page, "Can it fly?");
-    const s1 = (await state(page)).score;
-    expect(s1).toBeGreaterThan(0);
-    await ask(page, "Can it fly?");
-    await ask(page, "can it fly");
-    expect((await state(page)).score).toBe(s1);
-  });
-
-  test("ambient residents chat about their preferences", async ({ page }) => {
-    await open(page);
-    await talkTo(page, "ben");
-    await ask(page, "What's your name?");
-    expect(await lastNpcLines(page, 1)).toContain("Ben");
-    await ask(page, "What food do you like?");
-    expect(await lastNpcLines(page, 1)).toMatch(/bananas/);
-    await ask(page, "Do you want a banana?");
-    expect(await lastNpcLines(page, 1)).toContain("I like bananas");
-    const s = await state(page);
-    expect(s.mode).toBe("talk");
-    expect(s.props.some((p) => p.id === "banana")).toBe(false);
-  });
+test("the visible tutorial skip sticks after reload and leaves the host available for chat", async ({ page }) => {
+  await open(page, FRESH, "keep");
+  await expectStep(page, "approach");
+  await page.locator("#tutorialSkip").click();
+  await expect(page.locator("#tutorial")).toBeHidden();
+  await open(page, "test&fakemic", "keep");
+  expect((await state(page)).tutorial.done).toBe(true);
+  await expect(page.locator("#tutorial")).toBeHidden();
+  await talkTo(page, TUTORIAL.npc);
+  await expect(page.locator("#quiz")).toBeHidden();
+  expect(await ask(page, "What's your name?")).toContain("Mr. Mori");
 });

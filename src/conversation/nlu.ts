@@ -148,7 +148,7 @@ function all<T extends Entity["type"]>(found: Found[], type: T): Extract<Entity,
 
 const WANT_VERBS = new Set(["eat", "drink", "do", "play", "ride", "go", "have", "make", "see", "buy", "watch"]);
 
-function answerIn(phrase: string, mode: "identity" | "want" | "fragment", verb?: string): AnswerRef | undefined {
+function answerIn(phrase: string, mode: "identity" | "want" | "fragment" | "quiz" | "quiz-identity", verb?: string): AnswerRef | undefined {
   const [first, ...rest] = phrase.split(" ");
   const hasArticle = ARTICLES.has(first);
   const words = hasArticle ? rest : [first, ...rest];
@@ -160,10 +160,10 @@ function answerIn(phrase: string, mode: "identity" | "want" | "fragment", verb?:
   if (noun?.end === words.length && noun.start === modifiers.reduce((n, f) => n + f.end - f.start, 0)
     && modifiers.every((f) => f.entities.some((e) => e.type === "color" || e.type === "adjective"))) {
     const entities = noun.entities;
-    if (mode === "identity" && (entities.some((e) => e.type === "category")
-      || colorsOrAdjectives(entities) && !hasArticle)) return;
+    if (mode === "identity" && entities.some((e) => e.type === "category")) return;
+    if ((mode === "identity" || mode === "quiz-identity") && !hasArticle && colorsOrAdjectives(entities)) return;
     const sport = entities.find((e) => e.type === "sport")?.sport;
-    if (sport && mode !== "identity" && !hasArticle && (!verb || ["play", "cycle", "skate"].includes(verb))) {
+    if (sport && (mode === "want" || mode === "fragment") && !hasArticle && (!verb || ["play", "cycle", "skate"].includes(verb))) {
       return Object.hasOwn(SPORT_GEAR, sport) ? { kind: "activity", verb: verb ?? "play", thing: sport } : { kind: "talk", word: sport };
     }
     const object = entities.find((e) => e.type === "object");
@@ -175,6 +175,13 @@ function answerIn(phrase: string, mode: "identity" | "want" | "fragment", verb?:
   if (!found.length && words.length === 1 && /^[a-z]+$/.test(words[0]) && !/^(?:it|that|this|one|something|anything|not|to|you|me|a|an|the|some)$/.test(words[0])) {
     return { kind: "talk", word: words[0] };
   }
+}
+
+/** Read a noun phrase or an identification. Other question forms have no answer slot. */
+export function quizAnswer(raw: string): AnswerRef | undefined {
+  const { text } = normalize(raw);
+  const prefix = /^(?:(?:i think|i guess|maybe|perhaps) )?(it is |that is |they are |is it |is that |are they )?/.exec(text)!;
+  return answerIn(text.slice(prefix[0].length), prefix[1] ? "quiz-identity" : "quiz");
 }
 
 function colorsOrAdjectives(entities: Entity[]): boolean {

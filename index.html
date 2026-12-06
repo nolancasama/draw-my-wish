@@ -1,24 +1,24 @@
 <!doctype html>
-<html lang="en">
+<html lang="ja">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
   <title>Mystery Town</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ctext y='52' font-size='52'%3E%F0%9F%94%8D%3C/text%3E%3C/svg%3E" />
-  <meta name="description" content="Explore a living town, ask questions in English, and guess what the residents wish for." />
+  <meta name="description" content="Explore Mystery Town and solve eight mysteries with up to three English hints each." />
 </head>
 <body>
   <div id="app">
-    <canvas id="scene" aria-label="Town"></canvas>
+    <canvas id="scene" aria-label="ミステリータウン"></canvas>
     <div id="marks" aria-hidden="true"></div>
     <div id="bubbles"></div>
 
     <header id="hud" class="hidden">
-      <div id="picnic" class="chip-row" aria-label="Picnic party progress"></div>
+      <div id="picnic" class="chip-row" aria-label="ピクニックまでの進み具合"></div>
       <div class="hud-right">
         <div id="score" class="score" aria-live="polite"><span class="star">★</span><b>0</b></div>
-        <button id="journalBtn" class="icon-btn" title="Journal / ノート" aria-label="Journal">📖</button>
-        <button id="settingsBtn" class="icon-btn" title="Settings / 設定" aria-label="Settings">⚙️</button>
+        <button id="journalBtn" class="icon-btn" title="ノート / Journal" aria-label="ノート / Journal">📖</button>
+        <button id="settingsBtn" class="icon-btn" title="設定 / Settings" aria-label="設定 / Settings">⚙️</button>
       </div>
     </header>
 
@@ -27,53 +27,79 @@
       <span class="en">Walk: arrow keys or tap the ground</span><span class="ja">矢印キーか地面をタップで歩こう</span>
     </div>
 
-    <section id="encounter" class="hidden" aria-label="Conversation">
+    <div id="tutorialHome">
+      <aside id="tutorial" class="tutorial hidden" aria-label="クイズのれんしゅう">
+        <p id="tutorialText" role="status"></p>
+        <button id="tutorialSkip" type="button">スキップ</button>
+      </aside>
+    </div>
+
+    <section id="encounter" class="hidden" aria-label="会話 / Conversation">
       <div id="talkPanel" class="talk-panel">
         <div class="panel history-panel">
           <div class="talk-head">
             <div id="talkName" class="talk-name"></div>
-            <button id="leaveBtn" class="leave-btn" aria-label="Leave"><span class="en">Bye</span><span class="ja">さよなら</span></button>
+            <button id="leaveBtn" class="leave-btn" aria-label="もどる / Leave"><span class="en">Bye</span><span class="ja">もどる</span></button>
           </div>
+          <section id="quiz" class="quiz hidden" aria-labelledby="quizQuestion">
+            <div id="quizTutorial"></div>
+            <h2 id="quizQuestion" lang="en">What is it?</h2>
+            <ol id="quizHints" class="quiz-hints"></ol>
+            <template id="quizHintTemplate">
+              <li class="quiz-hint">
+                <div class="hint-top">
+                  <span class="hint-number" lang="en"></span>
+                  <button class="hint-replay hidden" type="button">🔊</button>
+                  <button class="hint-translate hidden" type="button" aria-expanded="false">日本語</button>
+                </div>
+                <p class="hint-en" lang="en"></p>
+                <p class="hint-ja hidden"></p>
+              </li>
+            </template>
+            <div id="quizFooter" class="quiz-footer">
+              <button id="nextHint" type="button">次のヒント / <span lang="en">Next Hint</span></button>
+              <div class="quiz-potential" role="status">いまのポイント <b id="quizPotential"></b></div>
+            </div>
+            <p id="quizMessage" class="quiz-message hidden" role="status"></p>
+            <div id="quizPoints" class="quiz-points hidden" role="status">
+              <span id="quizEarnedLabel">ポイント獲得</span><b id="quizEarned"></b>
+            </div>
+          </section>
           <ol id="history" class="history" aria-live="polite"></ol>
-          <div id="hints" class="hints hidden" role="dialog" aria-label="Hints">
-            <div class="hints-head"><span class="en">What can you ask?</span><span class="ja">何を聞く？</span><button id="hintsClose" class="hints-close" aria-label="Close">✕</button></div>
+          <div id="hints" class="hints hidden" role="dialog" aria-label="ヒント / Hints">
+            <div class="hints-head"><span class="en">What can you ask?</span><span class="ja">何を聞く？</span><button id="hintsClose" class="hints-close" aria-label="閉じる">✕</button></div>
             <div id="hintList" class="hint-list"></div>
           </div>
         </div>
         <div id="speak" class="panel speak">
           <div class="speak-row">
-            <button id="micBtn" class="mic-btn" aria-label="Talk"><span class="mic-icon">🎤</span></button>
+            <button id="micBtn" class="mic-btn" aria-label="話す / Talk"><span class="mic-icon">🎤</span></button>
             <div class="mic-side">
-              <div id="micStatus" class="mic-status"><span class="en">Talk</span><span class="ja">話す</span></div>
+              <div id="micStatus" class="mic-status" role="status"><span class="en">Talk</span><span class="ja">話す</span></div>
               <canvas id="wave" class="wave" width="240" height="44"></canvas>
             </div>
-            <button id="hintBtn" class="hint-btn" aria-label="Hint"><span>💡</span><small>Hint</small></button>
+            <button id="hintBtn" class="hint-btn" aria-label="ヒント / Hint"><span>💡</span><small>ヒント</small></button>
           </div>
           <form id="typeRow" class="type-row">
-            <button type="button" id="keysBtn" class="keys-btn" aria-label="Type instead">⌨️</button>
-            <input id="typeInput" type="text" autocomplete="off" spellcheck="false" placeholder="Type in English... / 英語で入力" aria-label="Type in English" />
-            <button id="typeSend" type="submit" class="type-send">Say</button>
+            <button type="button" id="keysBtn" class="keys-btn" aria-label="英語で入力 / Type instead">⌨️</button>
+            <input id="typeInput" type="text" autocomplete="off" spellcheck="false" placeholder="英語で入力" aria-label="英語で入力 / Type in English" />
+            <button id="typeSend" type="submit" class="type-send"><span class="en">Say</span><span class="ja">伝える</span></button>
           </form>
         </div>
       </div>
     </section>
-    <div id="scoreCard" class="score-card hidden" role="dialog" aria-label="Points">
-      <div id="scoreTotal" class="score-total"></div>
-      <div id="scoreParts" class="score-parts"></div>
-      <button id="continueBtn" class="big-btn"><span class="en">Continue</span><span class="ja">つづける</span></button>
-    </div>
-
     <div id="banner" class="banner hidden"></div>
     <div id="toast" class="toast hidden"></div>
     <div id="fade" class="fade"></div>
 
-    <div id="journal" class="sheet hidden" role="dialog" aria-label="Journal">
-      <div class="sheet-head"><b>Journal / ノート</b><button id="journalClose" class="icon-btn" aria-label="Close">✕</button></div>
+    <div id="journal" class="sheet hidden" role="dialog" aria-label="ノート / Journal">
+      <div class="sheet-head"><b>ノート / Journal</b><button id="journalClose" class="icon-btn" aria-label="閉じる">✕</button></div>
+      <div id="journalProgress" class="journal-progress"></div>
       <div id="journalBody" class="sheet-body"></div>
     </div>
 
-    <div id="settings" class="sheet small hidden" role="dialog" aria-label="Settings">
-      <div class="sheet-head"><b>Settings / 設定</b><button id="settingsClose" class="icon-btn" aria-label="Close">✕</button></div>
+    <div id="settings" class="sheet small hidden" role="dialog" aria-label="設定 / Settings">
+      <div class="sheet-head"><b>設定 / Settings</b><button id="settingsClose" class="icon-btn" aria-label="閉じる">✕</button></div>
       <div class="sheet-body settings-body">
         <label><input type="checkbox" id="setSlow" /> Slow voice / ゆっくり話す</label>
         <label><input type="checkbox" id="setSound" checked /> Sound / 音</label>
@@ -86,10 +112,10 @@
       <div class="title-card">
         <div class="logo">Mystery <span>Town</span></div>
         <p class="tag">
-          <span class="en">Explore the town and talk to the residents.</span>
-          <span class="ja">町を歩いて、住人に話しかけよう。英語で質問して、何をほしがっているか考えよう。わかったら、英語で答えを伝えてみよう！</span>
+          <span class="en" lang="en">Three Hint Quiz</span>
+          <span class="ja">町で住人に話しかけて、英語のヒントを読もう。何か分かったら、英語で答えを伝えよう。8人のクイズをとくと、ピクニックが始まるよ！</span>
         </p>
-        <p class="answer-example"><span class="en">“Is it a ...?” &nbsp; “Do you want ...?”</span></p>
+        <p class="answer-example"><span class="en" lang="en">“Is it a ...?”</span></p>
         <button id="startBtn" class="big-btn" disabled><span class="en">Loading...</span><span class="ja">準備中</span></button>
         <button id="newBtn" class="text-btn hidden">New game / 新しく始める</button>
         <p class="mic-note">🎤 <span class="ja">このゲームはマイクを使います。マイクがなくても文字で遊べます。</span></p>

@@ -121,7 +121,7 @@ export class Scenes {
   // -------------------------------------------------------------------------
 
   /** Make the accepted object appear with a little magic. */
-  async materialize(def: ObjectDef, at: P & { y?: number }, area: Area, face = 0): Promise<Entity> {
+  async materialize(def: ObjectDef, at: P & { y?: number }, area: Area, face = 0, onAppear?: (entity: Entity) => void): Promise<Entity> {
     const pos = V(at.x, (at.y ?? 0) + 0.4, at.z);
     this.fx.burst("sparkle", pos, 26, 0.9);
     this.fx.burst("star", pos, 6, 0.6);
@@ -140,6 +140,8 @@ export class Scenes {
     }
     const obj3 = e.object;
     const target = obj3.scale.x;
+    obj3.scale.setScalar(0.01 * target);
+    onAppear?.(e);
     const t0 = this.clock.t;
     sfx.pop();
     await this.clock.until(() => {

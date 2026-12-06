@@ -1,5 +1,5 @@
 /**
- * Tunable numbers in one place. Scoring weights are the plan's provisional
+ * Tunable numbers in one place. The legacy conversation flow uses a
  * 40/30/20/10 split of 100 points per resident helped.
  */
 export const SCORING = {
@@ -22,6 +22,12 @@ export const SCORING = {
 
 /** Facts that are not "discoveries" (the resident already said them, or they're small talk). */
 export const NON_DISCOVERY_FACTS = new Set(["name", "feeling", "go"]);
+
+export const QUIZ_SCORING = {
+  base: { 1: 100, 2: 75, 3: 50 },
+  wrongPenalty: 10,
+  minimum: 10
+};
 
 export const WORLD = {
   /** Talk range (m). */

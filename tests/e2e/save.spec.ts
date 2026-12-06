@@ -57,7 +57,13 @@ test("a v1 save keeps solved scenes, pond animals, settings and legacy history a
   await expect(page.locator("#encounter")).toBeHidden();
 
   const written = await page.evaluate((key) => JSON.parse(localStorage.getItem(key)!), SAVE_KEY);
-  expect(written).toMatchObject({ v: 2, accepted: legacy.accepted, score: legacy.score, partyDone: true, settings });
+  expect(written).toMatchObject({ v: 3, accepted: legacy.accepted, score: legacy.score, partyDone: true, settings, tutorial: { done: true } });
+  // The old per-resident score is kept; every unfinished resident gets a quiz.
+  expect(written.earnedPoints).toEqual({ yui: 56 });
+  for (const id of ["hana", "jiro", "kenta", "mei", "rio", "sora", "ume"]) {
+    expect(written.assignments[id], id).toMatch(new RegExp(`^${id}-`));
+    expect(written.quizzes[id]).toMatchObject({ revealed: 1, wrong: [], status: "open" });
+  }
   expect(written.pondAnimals).toEqual([expect.objectContaining({ id: "frog" })]);
   expect(written).not.toHaveProperty("leftovers");
   expect(written.records.yui).not.toHaveProperty("unlocked");
@@ -66,4 +72,32 @@ test("a v1 save keeps solved scenes, pond animals, settings and legacy history a
     { who: "legacy", text: "(drawing) broccoli", t: 2 },
     { who: "legacy", text: "(drawing) guitar", t: 3 }
   ]);
+});
+
+test("revealed hints, wrong guesses and the assigned mystery survive a reload; a new seed draws differently", async ({ page }) => {
+  await open(page, "test&fakemic&reset&seed=12");
+  const first = (await state(page)).assignments;
+  await talkTo(page, "kenta");
+  await page.locator("#nextHint").click();
+  await expect(page.locator('#quizHints .quiz-hint[data-hint="2"]')).toHaveAttribute("data-revealed", "true");
+  await page.fill("#typeInput", "a car");
+  await page.locator("#typeSend").click();
+  await expect.poll(async () => (await state(page)).quizzes.kenta.wrong).toEqual(["car"]);
+  await page.click("#leaveBtn");
+
+  await open(page, "test&fakemic");
+  const restored = await state(page);
+  expect(restored.assignments).toEqual(first);
+  expect(restored.quizzes.kenta).toMatchObject({ revealed: 2, wrong: ["car"], status: "open" });
+  await talkTo(page, "kenta");
+  await expect(page.locator('#quizHints .quiz-hint[data-hint="2"]')).toHaveAttribute("data-revealed", "true");
+  await expect(page.locator('#quizHints .quiz-hint[data-hint="3"]')).toHaveAttribute("data-revealed", "false");
+  await expect(page.locator("#quizPotential")).toHaveText("65");
+
+  const draws = new Set([JSON.stringify(first)]);
+  for (const seed of [1, 2, 3]) {
+    await open(page, `test&fakemic&reset&seed=${seed}`);
+    draws.add(JSON.stringify((await state(page)).assignments));
+  }
+  expect(draws.size).toBeGreaterThan(1);
 });

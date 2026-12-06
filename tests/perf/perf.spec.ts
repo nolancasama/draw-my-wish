@@ -5,16 +5,18 @@
  * triangle budgets are the renderer-independent Chromebook guard.
  */
 import { expect, test } from "@playwright/test";
-import { open, solve, state } from "../e2e/helpers.ts";
+import { FRESH, open, PICNIC_QUIZZES, quizQuery, solve, state } from "../e2e/helpers.ts";
 
 test("busy town stays within budgets", async ({ page }, info) => {
-  await open(page);
+  await open(page, `${FRESH}&${quizQuery(...PICNIC_QUIZZES)}`);
   try {
-    await solve(page, "kenta", [], "Do you want to ride a bicycle?");
-    await solve(page, "mei", [], "Do you want to play soccer?");
-    await solve(page, "yui", [], "Do you want to play the guitar?");
-    await solve(page, "sora", [], "Is it a frog?");
-    await solve(page, "ume", [], "Is it a penguin?");
+    await page.evaluate(() => window.__dmw.setTimeScale(3));
+    await solve(page, "kenta", "bicycle");
+    await solve(page, "mei", "soccer ball");
+    await solve(page, "yui", "guitar");
+    await solve(page, "sora", "frog");
+    await solve(page, "ume", "penguin");
+    await page.evaluate(() => window.__dmw.setTimeScale(1));
     await expect.poll(async () => {
       const s = await state(page);
       return s.mode === "explore" && s.soccer && s.props.some((p) => p.id === "guitar") &&
